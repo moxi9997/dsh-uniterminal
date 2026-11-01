@@ -73,6 +73,12 @@
   opacity: 0.75;
 }
 
+/* 配置来源说明：紧跟工具条的一行。与 .uniterminal-hint 的差别只有下边距——
+   它要和下面的列表拉开距离，否则会被读成列表的第一行。 */
+.uniterminal-config-note {
+  padding: 0 2px 8px;
+}
+
 /* 表单标签：比正文小一档 + 加粗——层级靠"字号差 + 字重差"建立，
    之前标签、输入值、提示段落全是 14px，眼睛分不出主次。 */
 .uniterminal-pane label {

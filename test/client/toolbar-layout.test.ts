@@ -42,4 +42,21 @@ describe("toolbar layout (M43)", () => {
     // 窄窗口换行的是整行，不是按钮里的字
     expect(css).toMatch(/\.uniterminal-toolbar \{[^}]*flex-wrap: wrap;[^}]*\}/s);
   });
+
+  /**
+   * 配置来源：这是本插件与「会改写 ~/.ssh/config」的同类插件最实在的区别，
+   * 也是"只读导入"这个承诺在界面上的唯一出口——所以它必须
+   *   ① 出现在真正的工具栏之后（同一个"列表顶部"位置，不是浮层里）；
+   *   ② 明确写出"只读"，而不是只说"来自 ssh config"。
+   */
+  it("says the ssh-config import is read-only, right below the host list toolbar", async () => {
+    const source = await readFile(new URL("../../src/client/HostListView.tsx", import.meta.url), "utf8");
+
+    const paneIndex = source.indexOf('className="uniterminal-pane"');
+    const noteIndex = source.indexOf("uniterminal-config-note");
+    expect(noteIndex).toBeGreaterThan(paneIndex);
+    // 必须紧跟在工具栏闭合之后，不能被挪到页面底部或浮层里
+    expect(source.indexOf('className="uniterminal-toolbar"', paneIndex)).toBeLessThan(noteIndex);
+    expect(source).toMatch(/~\/\.ssh\/config 只读导入/);
+  });
 });

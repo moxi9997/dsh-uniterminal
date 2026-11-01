@@ -1095,6 +1095,11 @@ async function previewImport(): Promise<void> {
           )}
         </span>
       </div>
+      {/* 配置来源：这条是我们和"会改写 ssh config"的同类插件最实在的区别，
+          以前完全没露出来。措辞按事实写——导入只读，所有写操作都落在 ~/.dsh/uniterminal/ */}
+      <p className="uniterminal-hint uniterminal-config-note">
+        ~/.ssh/config 只读导入：在这里增删改主机，都不会回写那个文件。
+      </p>
       {folderDraft !== undefined && (
         <div className="uniterminal-overlay">
           <div className="uniterminal-overlay-panel">
