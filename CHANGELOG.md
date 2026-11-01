@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.2.19] - 2026-11-01
+
 ### 新增
 
 - **主机列表「资产化」**：
@@ -17,7 +19,7 @@
 - `Profile` 新增可选字段 `pinned`（旧存档读作未收藏，不改写原文件）。
 - 状态芯片的两道时间闸门、收藏排序、抽屉格式化、并发控制都抽成**纯函数**并单测；
   采集脚本改成**单一来源**（`monitor.ts` 导出 `MONITOR_SECTIONS`，状态栏与巡检共用），并加了「不许再抄一份字面量」的锁。
-- 用例数 **923 → 1017**（新增 6 个测试文件）。
+- 用例数 **923 → 1027**（新增 7 个测试文件）。
 
 ### 工程
 
@@ -109,7 +111,8 @@
 - 64 个测试文件 / 915 个用例（含 jsdom 真实交互用例）；`pnpm audit --prod` 零已知漏洞。
 - `prepublishOnly` 强制跑 typecheck + test + build，过不了发不出去。
 
-[Unreleased]: https://github.com/WinKing-R/dsh-uniterminal/compare/v0.2.18...HEAD
+[Unreleased]: https://github.com/WinKing-R/dsh-uniterminal/compare/v0.2.19...HEAD
+[0.2.19]: https://github.com/WinKing-R/dsh-uniterminal/compare/v0.2.18...v0.2.19
 [0.2.18]: https://github.com/WinKing-R/dsh-uniterminal/compare/v0.2.17...v0.2.18
 [0.2.17]: https://github.com/WinKing-R/dsh-uniterminal/compare/v0.2.16...v0.2.17
 [0.2.16]: https://github.com/WinKing-R/dsh-uniterminal/releases/tag/v0.2.16
