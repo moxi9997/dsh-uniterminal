@@ -934,6 +934,29 @@ function storedKeyPathOf(stored: Record<string, unknown> | undefined): string | 
 }
 
 /** 取消"记住密码"后清掉已存口令；失败只是留下 diag，不影响"配置已保存"这条主流程。 */
+/**
+ * 把用户刚输入的口令立刻写进凭据库。
+ *
+ * 从前只有「连接成功」才写（后端 rememberPassword），于是勾了「记住密码」再点
+ * 「保存配置」时，界面说"已保存配置"、凭据库里却什么都没有——用户回头一测，
+ * 收到的是 password required（用户实报）。写库失败必须如实说：静默失败会让下一次
+ * 测试莫名其妙地失败，而且用户会以为是自己密码记错了。
+ *
+ * 返回值是失败原因（成功为 undefined）：调用方用它决定提示哪句话。
+ */
+async function rememberStoredPassword(profileId: string, secret: string): Promise<string | undefined> {
+  try {
+    const res = await api.post<{ ok?: boolean; error?: string }>(
+      "/api/uniterminal/profiles/remember-password",
+      { profileId, password: secret },
+    );
+    if (!res.ok) return res.error.message;
+    return undefined;
+  } catch (error) {
+    return String(error);
+  }
+}
+
 async function forgetStoredPassword(profileId: string): Promise<void> {
   try {
     await api.post("/api/uniterminal/profiles/forget-password", { profileId });
@@ -1230,8 +1253,18 @@ async function forgetStoredPassword(profileId: string): Promise<void> {
       // 不再记住口令时，把凭据库里的口令也清掉：只改 remember 标记的话，
       // 列表面板仍从 /security/refs 看到它，"已记住"盾牌会一直亮着。
       if (!next.remember) await forgetStoredPassword(profileId);
+      // 反过来：勾了「记住密码」就把这次输入的口令立刻写进凭据库。
+      // 只存档案却显示「已保存配置」，是这句提示在骗人（用户实报：保存后测试仍报 password required）。
+      let rememberError: string | undefined;
+      if (next.remember === true && usePassword && password !== "") {
+        rememberError = await rememberStoredPassword(profileId, password);
+        if (rememberError !== undefined) {
+          reportClient("client.password-remember-failed", { id: profileId, error: rememberError.slice(0, 200) });
+        }
+      }
       // 服务端拒收了空私钥配置：如实告诉用户这条认证方式没有保存（失败语义，仍是红）
       if (warning !== undefined) setNotice(warning);
+      else if (rememberError !== undefined) setNotice("配置已保存，但密码没写进凭据库：" + rememberError);
       else setOk("已保存配置");
       setRefreshKey((key) => key + 1);
       reportClient("client.profile-saved", { id: profileId, usePassword, useKey, warning: warning !== undefined });

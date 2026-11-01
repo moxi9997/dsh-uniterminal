@@ -192,6 +192,10 @@ export const UNITERMINAL_ROUTES = {
   // 取消"记住密码"时清掉已存口令：此前只改 remember 标记，凭据库里的口令还在，
   // 于是列表里的盾牌图标一直亮着（用户实报）
   profilesForget: "/api/uniterminal/profiles/forget-password",
+  // 显式保存口令：用户勾了「记住密码」并点「保存配置」时立刻写库。
+  // 在此之前只有"会话成功建立"才写（rememberPassword），于是"已保存配置"是句谎话——
+  // 用户回头测试主机，收到的是 password required（用户实报）。
+  profilesRemember: "/api/uniterminal/profiles/remember-password",
   // 文件夹三个端点都用 exact 路由：/folders/delete 与 /folders/rename 都是独立路径，
   // 绝不靠前缀匹配（尾斜杠事故的教训）
   folders: "/api/uniterminal/folders",
@@ -1667,6 +1671,42 @@ const forgetProfilePassword = async (req: IncomingMessage, res: ServerResponse):
   sendJson(res, 200, { ok: true, removed });
 };
 
+/**
+ * 显式保存口令：表单里勾了「记住密码」并点「保存配置」时调用。
+ *
+ * 与 `rememberPassword()` 的分工是时机：那条只在会话成功建立之后写库（口令已验证可用），
+ * 这条是用户明确要求"现在就存"。两条写同一个 ref，后写覆盖先写。
+ *
+ * 口令只进凭据库：响应里不回显，诊断只记 id。
+ */
+const rememberProfilePassword = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+  if (!(await guard(res, "security"))) return;
+  if (req.method !== "POST") {
+    sendJson(res, 405, { error: "method not allowed" });
+    return;
+  }
+  let profileId: string;
+  let password: string;
+  try {
+    const body = requireRecord(await readJson(req), "body");
+    profileId = requireText(body.profileId, "profileId");
+    password = requireText(body.password, "password");
+  } catch (error) {
+    // 只记类别，不记内容：这里出错的正文里可能就带着用户输入的口令
+    diag("profile.remember-bad-request", { error: messageOf(error).slice(0, 160) });
+    sendJson(res, 400, { error: messageOf(error) });
+    return;
+  }
+  try {
+    await security?.put(CREDENTIAL_PREFIX + profileId, password);
+  } catch (error) {
+    sendSecurityFailure(res, error);
+    return;
+  }
+  diag("profile.password-remembered", { id: profileId });
+  sendJson(res, 200, { ok: true });
+};
+
 const deleteProfileKey = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     if (!(await guard(res, "security"))) return;
     if (req.method !== "POST") {
@@ -2506,6 +2546,19 @@ const deleteProfileKey = async (req: IncomingMessage, res: ServerResponse): Prom
           await forgetProfilePassword(req, res);
         } catch (error) {
           diag("profile.forget-failed", { error: messageOf(error).slice(0, 160) });
+          sendJson(res, 500, { error: "uniterminal: " + messageOf(error) });
+        }
+      },
+    },
+    {
+      kind: "exact",
+      path: UNITERMINAL_ROUTES.profilesRemember,
+      handler: async (req, res) => {
+        if (!allowLoopback(req, res)) return;
+        try {
+          await rememberProfilePassword(req, res);
+        } catch (error) {
+          diag("profile.remember-failed", { error: messageOf(error).slice(0, 160) });
           sendJson(res, 500, { error: "uniterminal: " + messageOf(error) });
         }
       },

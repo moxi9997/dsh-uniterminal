@@ -79,3 +79,31 @@ describe("connect form overlay (M22)", () => {
     expect(dialog).not.toContain("getBoundingClientRect");
   });
 });
+
+/**
+ * 回归锁（用户实报）：勾了「记住密码」+ 输入密码 + 点「保存配置」，
+ * 界面显示「已保存配置」但凭据库里什么都没有，回头一测收到 password required。
+ *
+ * 原因：口令只在"会话成功建立"之后才写库，「保存配置」只写档案。
+ * 现在保存时也会写；写失败必须如实说，不许再显示成功。
+ */
+describe("saving the config with 记住密码 persists the password (user report)", () => {
+  it("posts the typed secret to the credential route when remember is on", async () => {
+    const source = await readFile(new URL("../../src/client/UniterminalTab.tsx", import.meta.url), "utf8");
+
+    expect(source).toContain('"/api/uniterminal/profiles/remember-password"');
+    expect(source).toContain("{ profileId, password: secret }");
+    // 三个条件缺一不可：勾了记住、走密码认证、这次真的输入了口令
+    expect(source).toContain('if (next.remember === true && usePassword && password !== "") {');
+    expect(source).toContain("rememberError = await rememberStoredPassword(profileId, password);");
+  });
+
+  it("says when the profile was saved but the password was not", async () => {
+    const source = await readFile(new URL("../../src/client/UniterminalTab.tsx", import.meta.url), "utf8");
+
+    // 存不下密码时不能再报「已保存配置」：那句话会让用户以为可以下次直连
+    expect(source).toContain('setNotice("配置已保存，但密码没写进凭据库：" + rememberError)');
+    // 诊断里不许出现口令本体
+    expect(source).toContain('reportClient("client.password-remember-failed", { id: profileId, error: rememberError.slice(0, 200) })');
+  });
+});

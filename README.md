@@ -127,7 +127,7 @@ pnpm remove @winking-r/dsh-uniterminal
 |---|---|
 | 主机 | 添加 / 编辑 / 删除（二次确认）/ 分组；从 `~/.ssh/config` 导入（**只读，不回写**）；连接前「测试」连通性；**孤儿会话可接管或关闭**（接管不需要重新输入密码） |
 | 主机状态 | 行内**状态芯片**：成功显示延迟但**5 分钟后变暗、30 分钟后回到「未测试」**（一次测量不是状态）；**失败留到下次测试**；「测试全部」批量测（≤3 并发）；点芯片打开**巡检抽屉**（系统 / 内核数 / 内存 / 磁盘 / 上次测试时间）；**收藏置顶** |
-| 认证 | 密码、私钥（读本地路径或粘贴内容）、**两者可同时启用**；按主机「记住密码」；跳板链 `ProxyJump` |
+| 认证 | 密码、私钥（读本地路径或粘贴内容）、**两者可同时启用**；按主机「记住密码」——**勾上并保存配置就立即写入凭据库**，不必先连一次；跳板链 `ProxyJump` |
 | 终端 | xterm.js，自适应尺寸，断线重连；面板重挂载与**页面刷新**后会话与输出不丢（存档落 `sessionStorage`） |
 | 文件 | SFTP 浏览、多选上传（带进度、可取消）、下载、新建目录、删除 |
 | 隧道 | `-L` 本地转发、`-R` 远程转发、`-D` SOCKS5；仅监听 `127.0.0.1`；随会话关闭自动回收 |
@@ -207,7 +207,7 @@ src/
 
 ## API 一览
 
-全部 30 条路径（`src/routes.ts` 的 `UNITERMINAL_ROUTES`）。除最后一行的内部端点外，都是用户可见接口；
+全部 31 条路径（`src/routes.ts` 的 `UNITERMINAL_ROUTES`）。除最后一行的内部端点外，都是用户可见接口；
 所有端点都要求 **loopback 来源**，非回环地址一律 403。
 
 | 方法 | 路径 | 用途 |
@@ -220,6 +220,7 @@ src/
 | POST | `/api/uniterminal/profiles/inspect` | 主机巡检：系统 / 内核数 / 内存 / 磁盘 / uptime（8000 ms 总时限，连接用完即关，不入会话列表） |
 | POST | `/api/uniterminal/profiles/key` · `/profiles/key/delete` | 粘贴私钥 / 清除 |
 | POST | `/api/uniterminal/profiles/forget-password` | 取消「记住密码」并删掉那条凭据 |
+| POST | `/api/uniterminal/profiles/remember-password` | 勾选「记住密码」并保存配置时，立即把口令写进系统凭据库（响应不回显口令）|
 | POST | `/api/uniterminal/folders` | 新建分组 |
 | POST | `/api/uniterminal/folders/rename` | 分组改名 |
 | POST | `/api/uniterminal/folders/delete` | 删除分组 |
