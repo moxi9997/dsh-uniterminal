@@ -29,6 +29,12 @@ export interface StoredProfile {
   tags?: string[];
   /** D10 记住密码：profiles.json 里唯一与凭据有关的字段，口令本身只进保险库。 */
   remember?: boolean;
+  /**
+   * 收藏（客户端抽屉置顶）。旧存档里没有这个字段，读作 false。
+   * 刻意保持**可选**而不在解析时补成 false：补值会让旧 profiles.json 在下次落盘时整份改写，
+   * 也会破坏「同一份数据序列化后与原文逐字节相同」的幂等口径（见 group-migration 的用例）。
+   */
+  pinned?: boolean;
   /** M2b 私钥认证：只有方式与路径；私钥内容只进 credentials.json（ref = key:<profileId>）。 */
   auth?: ProfileAuth;
   /**
@@ -242,6 +248,7 @@ const parseStoredProfile = (value: unknown): StoredProfile => {
     connectTimeoutMs: optionalNumber(record, "connectTimeoutMs"),
     tags: optionalStringArray(record, "tags"),
     remember: optionalBoolean(record, "remember"),
+    pinned: optionalBoolean(record, "pinned"),
     auth: optionalAuth(record),
     proxyJump: optionalProxyJump(record),
     createdAt,

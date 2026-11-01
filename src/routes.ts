@@ -17,12 +17,24 @@ import {
 import { normalizeTunnelSpec, TunnelError } from "./engine/tunnel.js";
 import type { TunnelManager, TunnelSpec } from "./engine/tunnel.js";
 import { ExecChannelError } from "./engine/types.js";
-import type { ProfileAuth, ProfileAuthKind, ProtocolKind, ResolvedProfile } from "./engine/types.js";
+import type {
+  ProfileAuth,
+  ProfileAuthKind,
+  ProtocolKind,
+  ResolvedProfile,
+  SessionHandle,
+} from "./engine/types.js";
 import { authKindOr, authKindsText, isAuthKind } from "./auth-kinds.js";
 import { nameLimitMessage, nameTooLong } from "./name-limits.js";
 import { scrubSecrets, type ExecMode, type ExecRunner } from "./agent-tools.js";
 import { diag } from "./host-diag.js";
-import { parseMonitor, unsupportedSample, type MonitorPrev } from "./monitor.js";
+import { MONITOR_SECTIONS, parseMonitor, unsupportedSample, type MonitorPrev } from "./monitor.js";
+import {
+  INSPECT_COMMAND,
+  INSPECT_TIMEOUT_MS,
+  parseHostInspect,
+  type HostInspectResult,
+} from "./host-inspect.js";
 import { AppearanceError, type AppearanceStore } from "./store/appearance.js";
 import type { KnownHosts } from "./store/known-hosts.js";
 import type { ProfileStore, StoredGroup, StoredProfile } from "./store/profile-store.js";
@@ -79,6 +91,11 @@ export interface RouteDeps {
   agentExec?: "on" | "off";
   /** M6-1 外观存储：缺省时 /appearance 一律 503——绝不假装外观已经存下来了。 */
   appearance?: AppearanceStore;
+  /**
+   * 主机巡检的总时限（缺省 INSPECT_TIMEOUT_MS = 8000ms）。
+   * 与 sftpUploadTimeoutMs 同理：只为让测试注入极短超时，线上无需设置。
+   */
+  inspectTimeoutMs?: number;
 }
 
 const LOOPBACK_ADDRESSES = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
@@ -128,10 +145,20 @@ const SFTP_UPLOAD_FINISH_TIMEOUT_MS = 60000;
  * 状态栏取数命令：只读 /proc 与 who，不再调用 df（用户已要求取消磁盘监控）。
  * 顺带的好处是彻底避开了「远端挂失联 NFS 时 df 永久阻塞」这条挂死路径。
  */
-const MONITOR_COMMAND =
-  "sh -c 'cat /proc/stat | head -1; echo ---; grep -E \"^(MemTotal|MemAvailable)\" /proc/meminfo; echo ---; cat /proc/uptime; echo ---; who 2>/dev/null | wc -l; echo ---; cat /proc/net/dev'";
+const MONITOR_COMMAND = "sh -c '" + MONITOR_SECTIONS + "'";
 /** 状态栏 4 秒轮询一次：单次取数的上限比一轮短，挂住的通道不会一轮压一轮。 */
 const MONITOR_TIMEOUT_MS = 6000;
+
+/**
+ * 巡检总时限到点：单独一类错误，好把「取数太慢」与「连不上」分开说。
+ * 不这么做的话，classifyTransportError 会把它归成传输层超时，界面就会讲成「主机可能离线」。
+ */
+class InspectTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super("巡检超时（" + String(Math.round(timeoutMs)) + " ms 内没有取到数据），请稍后重试");
+    this.name = "InspectTimeoutError";
+  }
+}
 
 /** 等待写流完成超过上限：单独一类错误，好把「超时」与「写流报错」分开记。 */
 class SftpUploadTimeoutError extends Error {
@@ -157,6 +184,8 @@ export const UNITERMINAL_ROUTES = {
   profilesImport: "/api/uniterminal/profiles/import",
   // M2c-2 测试连接：与 import 同理用 exact 独立路径，绝不落到 /profiles/<id> 的 DELETE 上
   profilesTest: "/api/uniterminal/profiles/test",
+  // 主机巡检：同样是与 /profiles 共享路径空间的独立动作，必须走 exact 独立路径
+  profilesInspect: "/api/uniterminal/profiles/inspect",
   // M2b 粘贴私钥：与 /profiles 共享路径空间，因此同样用 exact 独立路径
   profilesKey: "/api/uniterminal/profiles/key",
   profilesKeyDelete: "/api/uniterminal/profiles/key/delete",
@@ -601,6 +630,8 @@ function parseProfileInput(input: unknown): ProfileInput {
       connectTimeoutMs: optionalNumber(raw, "connectTimeoutMs"),
       tags: optionalStringArray(raw, "tags"),
       remember: optionalBoolean(raw, "remember"),
+      // 收藏：客户端抽屉置顶。旧存档没有这个字段，读作 false（见 store/profile-store.ts）
+      pinned: optionalBoolean(raw, "pinned"),
       auth: optionalAuth(raw),
       // M3-3 跳板链：从 ssh_config 导入或界面显式给出，都是每项 user@host:port 的字符串数组
       proxyJump: optionalStringArray(raw, "proxyJump"),
@@ -611,6 +642,15 @@ function parseProfileInput(input: unknown): ProfileInput {
     // M10-A 兼容：客户端还按 groupPath 调用；解析成 groupId 在处理器里做（要建表，是异步的）
     groupPath: optionalStringArray(raw, "groupPath"),
   };
+}
+
+/**
+ * 对外的档案视图：pinned 在存档里是**可选**的（旧存档没有这个字段），
+ * 对外一律给显式布尔，客户端不必自己兜底 undefined。
+ * 注意只改响应形状，不改落盘内容——旧 profiles.json 因此不会被整份改写。
+ */
+function profileView(profile: StoredProfile): StoredProfile {
+  return { ...profile, pinned: profile.pinned === true };
 }
 
 function importedToStored(host: ImportedHost, groupId: string | null): StoredProfile {
@@ -999,6 +1039,147 @@ export function createRoutes(manager: SessionManager, deps?: RouteDeps): WebRout
     }
   };
 
+  /**
+   * 主机巡检（客户端抽屉展示）：按存档解析认证 → 开一条**临时**连接跑一条只读命令 → 立刻关掉。
+   *
+   * 与 /profiles/test 走同一条路（registry 直连，刻意不经 SessionManager）：
+   * 不入 manager、不占 ring buffer、不注册升级路由，因此**绝不会出现在会话列表里**，
+   * 也不会被当成"这个主机已经连上了"。
+   *
+   * 契约：成功 200 { ok:true, at, ...指标 }；取数失败 200 { ok:false, error, at }。
+   * 连不上、超时、输出解析不出来都只是"这次巡检没结论"，绝不 500（见 host-inspect.ts）。
+   */
+  const inspectProfileHost = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    if (!(await guard(res, "profiles"))) return;
+    if (req.method !== "POST") {
+      sendJson(res, 405, { error: "method not allowed" });
+      return;
+    }
+    if (registry === undefined) {
+      sendJson(res, 503, { error: "uniterminal: transport registry unavailable" });
+      return;
+    }
+    let id: string;
+    try {
+      id = requireText(requireRecord(await readJson(req), "body").id, "id");
+    } catch (error) {
+      diag("profile.inspect-bad-request", { error: messageOf(error).slice(0, 160) });
+      sendJson(res, 400, { error: messageOf(error) });
+      return;
+    }
+    const stored = profiles?.get(id);
+    if (stored === undefined) {
+      diag("profile.inspect", { id, ok: false, reason: "unknown-profile" });
+      sendJson(res, 404, { error: "uniterminal: unknown profile" });
+      return;
+    }
+
+    const startedAt = Date.now();
+    const timeoutMs = deps?.inspectTimeoutMs ?? INSPECT_TIMEOUT_MS;
+    const deadline = startedAt + timeoutMs;
+    /**
+     * 连接与取数共享同一个总时限：巡检最多只花 timeoutMs，
+     * 到点先 abort（让传输层自己收尾），再让等的一方立刻拿到定时错误。
+     */
+    const beforeDeadline = <T,>(work: Promise<T>, onExpire: () => void): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const expired = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          onExpire();
+          reject(new InspectTimeoutError(timeoutMs));
+        }, Math.max(1, deadline - Date.now()));
+      });
+      return Promise.race([work, expired]).finally(() => {
+        if (timer !== undefined) clearTimeout(timer);
+      });
+    };
+    const reply = (body: HostInspectResult): void => {
+      diag("profile.inspect", {
+        id,
+        kind: stored.kind,
+        host: stored.host,
+        port: stored.port,
+        ok: body.ok,
+        ms: Date.now() - startedAt,
+        ...(body.ok ? {} : { error: body.error.slice(0, 160) }),
+      });
+      sendJson(res, 200, body);
+    };
+    const failed = (error: string): void => reply({ ok: false, error, at: Date.now() });
+
+    const target: ResolvedProfile = {
+      id: stored.id,
+      kind: stored.kind,
+      host: stored.host,
+      port: stored.port,
+      user: stored.user,
+      keepaliveMs: stored.keepaliveMs,
+      connectTimeoutMs: stored.connectTimeoutMs,
+      // 与测试连接同理：巡检必须走真实会话的跳板链，否则问的是另一台机器
+      proxyChain: stored.proxyJump,
+    };
+    const auth = await resolveAuth(target);
+    if (!auth.ok) {
+      // 认证都没过就不该建连接：结论是"巡检失败"，原因照原话给
+      failed(auth.error);
+      return;
+    }
+    // 凭据只活在这一次内存态档案里：不写库、不进响应、不进诊断
+    const resolved: ResolvedProfile = { ...target };
+    if (auth.password !== undefined) resolved.password = auth.password;
+    if (auth.privateKey !== undefined) resolved.privateKey = auth.privateKey;
+    if (auth.passphrase !== undefined) resolved.passphrase = auth.passphrase;
+    const scrubFailure = (message: string): string =>
+      scrub(scrub(scrub(message, auth.password ?? ""), auth.privateKey ?? ""), auth.passphrase ?? "");
+
+    const controller = new AbortController();
+    let handle: SessionHandle | undefined;
+    /** 超时先到（这次 open 已被放弃）：晚一步连上的那条连接要由下面的 then 收掉。 */
+    let abandoned = false;
+    try {
+      const opening = registry.require(stored.kind).open(resolved, controller.signal);
+      // 超时先到时这次 open 的拒绝必须已被接管（否则会变成 unhandledRejection）；
+      // 而它要是晚一步还是连上了，也必须立刻关掉——绝不留一条没人管的半开通道。
+      void opening.then(
+        (late) => {
+          if (abandoned) void late.close().catch(() => undefined);
+        },
+        () => undefined,
+      );
+      handle = await beforeDeadline(opening, () => {
+        abandoned = true;
+        controller.abort();
+      });
+      if (handle.exec === undefined) {
+        failed("uniterminal: 该连接协议不支持巡检（没有 exec 通道）");
+        return;
+      }
+      const running = handle.exec(INSPECT_COMMAND, { timeoutMs: Math.max(1, deadline - Date.now()) });
+      void running.catch(() => undefined);
+      const outcome = await beforeDeadline(running, () => controller.abort());
+      // 传输层自己判了超时：部分输出不可信，按失败回，界面才有话可说
+      if (outcome.timedOut) throw new InspectTimeoutError(timeoutMs);
+      // 一个字都没拿到又非零退出：远端连 sh 都跑不起来
+      if (outcome.code !== 0 && outcome.stdout.trim() === "") {
+        failed("uniterminal: 巡检命令执行失败（exit " + String(outcome.code) + "）");
+        return;
+      }
+      reply({ ok: true, at: Date.now(), ...parseHostInspect(outcome.stdout) });
+    } catch (error) {
+      // 分类一下再给文案：超时 / 拒绝 / 认证各说各的，不让用户被引去查口令
+      failed(error instanceof InspectTimeoutError ? error.message : scrubFailure(classifyTransportError(error).message));
+    } finally {
+      // 临时连接无论如何都要收掉：巡检一次留一条半开通道会把远端的会话上限用光
+      if (handle !== undefined) {
+        try {
+          await handle.close();
+        } catch {
+          // 数据已经拿到了，close 的失败不改变结论
+        }
+      }
+    }
+  };
+
   const listProfiles = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     if (!(await guard(res, "profiles"))) return;
     if (req.method !== "GET") {
@@ -1006,7 +1187,10 @@ export function createRoutes(manager: SessionManager, deps?: RouteDeps): WebRout
       return;
     }
     // groups 是分组表的原样输出：路径是客户端自己派生的，宿主不再拼一份给它
-    sendJson(res, 200, { profiles: profiles?.list() ?? [], groups: profiles?.listGroups() ?? [] });
+    sendJson(res, 200, {
+      profiles: (profiles?.list() ?? []).map(profileView),
+      groups: profiles?.listGroups() ?? [],
+    });
   };
 
   /**
@@ -1050,7 +1234,7 @@ export function createRoutes(manager: SessionManager, deps?: RouteDeps): WebRout
     await profiles?.upsert(profile);
     if (authDropped) diag("profile.auth-dropped", { id: profile.id });
     diag("profile.upserted", { id: profile.id, kind: profile.kind, host: profile.host, port: profile.port });
-    const saved = profiles?.get(profile.id) ?? profile;
+    const saved = profileView(profiles?.get(profile.id) ?? profile);
     sendJson(res, 201, authDropped ? { profile: saved, warning: KEY_AUTH_UNCONFIGURED } : { profile: saved });
   };
 
@@ -2289,6 +2473,19 @@ const deleteProfileKey = async (req: IncomingMessage, res: ServerResponse): Prom
     },
     {
       kind: "exact",
+      path: UNITERMINAL_ROUTES.profilesInspect,
+      handler: async (req, res) => {
+        if (!allowLoopback(req, res)) return;
+        try {
+          await inspectProfileHost(req, res);
+        } catch (error) {
+          diag("profile.inspect-failed", { error: messageOf(error).slice(0, 160) });
+          sendJson(res, 500, { error: "uniterminal: " + messageOf(error) });
+        }
+      },
+    },
+    {
+      kind: "exact",
       path: UNITERMINAL_ROUTES.profilesKey,
       handler: async (req, res) => {
         if (!allowLoopback(req, res)) return;
@@ -2398,8 +2595,8 @@ const deleteProfileKey = async (req: IncomingMessage, res: ServerResponse): Prom
         if (!allowLoopback(req, res)) return;
         try {
           const pathname = requestPath(req);
-          // 前缀路由与 /profiles/import、/profiles/test 共享路径空间：无论宿主的匹配顺序如何，
-          // 这两个都是独立动作，绝不落到「删除 /profiles/<id>」上。
+          // 前缀路由与 /profiles/import、/profiles/test、/profiles/inspect 共享路径空间：
+          // 无论宿主的匹配顺序如何，这几个都是独立动作，绝不落到「删除 /profiles/<id>」上。
           if (pathname === UNITERMINAL_ROUTES.profilesImport) {
             if (req.method !== "POST") {
               sendJson(res, 405, { error: "method not allowed" });
@@ -2410,6 +2607,10 @@ const deleteProfileKey = async (req: IncomingMessage, res: ServerResponse): Prom
           }
           if (pathname === UNITERMINAL_ROUTES.profilesTest) {
             await testProfileConnection(req, res);
+            return;
+          }
+          if (pathname === UNITERMINAL_ROUTES.profilesInspect) {
+            await inspectProfileHost(req, res);
             return;
           }
           await removeProfile(req, res);

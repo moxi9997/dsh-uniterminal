@@ -45,6 +45,17 @@ const MAX_DISKS = 2;
 /** 伪文件系统：它们的容量对"磁盘占用"没有意义。 */
 const PSEUDO_FILESYSTEMS: ReadonlySet<string> = new Set(["tmpfs", "devtmpfs", "overlay", "squashfs"]);
 
+/**
+ * 状态栏命令的**脚本正文**（不含 sh -c 包装）：五段指标的唯一事实来源。
+ *
+ * 巡检（host-inspect.ts）在它末尾追加三段、交给同一个 parseMonitor 解析前五段，
+ * 因此它一旦改动（增删段、调顺序），两边**一起**变。
+ * 导出而不是各抄一份的原因很具体：抄一份的写法在改动时不会报错，
+ * 只会让巡检静默按错位的下标读数据——这一类缺陷正是本仓库用源码断言防的那种。
+ */
+export const MONITOR_SECTIONS =
+  'cat /proc/stat | head -1; echo ---; grep -E "^(MemTotal|MemAvailable)" /proc/meminfo; echo ---; cat /proc/uptime; echo ---; who 2>/dev/null | wc -l; echo ---; cat /proc/net/dev';
+
 const finiteOrZero = (value: number): number => (Number.isFinite(value) ? value : 0);
 
 interface CpuCounters {

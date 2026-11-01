@@ -48,6 +48,8 @@ export interface HostProfile {
   remember?: boolean;
   /** M3-10 跳板链：按顺序经过这些跳板机，每项 user@host:port；不出现即直连。 */
   proxyJump?: string[];
+  /** 收藏：列表接口会返回；老存档没有这个字段就是未收藏（顺序照旧）。 */
+  pinned?: boolean;
 }
 
 export interface HostListViewProps {
@@ -119,6 +121,241 @@ function testFailureText(error: ApiError): string {
   const detail = (body as { error?: unknown }).error;
   if (detail === undefined || detail === null) return "未知错误";
   return String(detail);
+}
+
+/** POST /profiles/inspect 的响应：成功带回巡检数据，失败是 { ok:false, error, at }。 */
+export interface ProfileInspect {
+  ok?: boolean;
+  /** 这次采集的时刻（毫秒）。 */
+  at?: number;
+  os?: { name?: string; version?: string };
+  cpu?: { cores?: number };
+  mem?: { totalMb?: number; usedMb?: number };
+  disk?: { mount?: string; sizeMb?: number; usedMb?: number; pct?: number }[];
+  uptimeSec?: number;
+  error?: string;
+}
+
+/**
+ * 一次「测试连接」的结论。
+ *
+ * 它是**状态**，不是快照：失败要留到下一次测试有结论为止，
+ * 成功则交给 chipState 的两道时间闸门收口（见下面两个常量）。
+ */
+export interface HostTestResult {
+  ok: boolean;
+  /** 成功：往返毫秒。 */
+  ms?: number;
+  /** 失败：原因原文（宿主给的，或本地 catch 到的文案）。 */
+  error?: string;
+  /** 测完的时刻：芯片靠它判断什么时候变暗、什么时候回落成「未测试」。 */
+  at: number;
+}
+
+/**
+ * 成功结论的两道时间闸门——**纯数据**，界面不要自己再算一遍：
+ * - 5 分钟后**变暗**（整块降到 .55）：结论还在，但它不该和刚测完的一样醒目；
+ * - 30 分钟后**回落到「未测试」**：半小时前的延迟不代表现在可达，留着就是误导。
+ * 失败不受时间影响：失败是状态，不是快照。
+ */
+export const CHIP_DIM_AFTER_MS = 5 * 60 * 1000;
+export const CHIP_STALE_AFTER_MS = 30 * 60 * 1000;
+/** 芯片随时间的重算节拍：30 秒一格，够上面两道闸门用，也不必给每台主机各挂一个定时器。 */
+export const CHIP_TICK_MS = 30 * 1000;
+/** 「测试全部」的并发上限：再多就是一次开好几条临时连接，面板自己也会被拖慢。 */
+export const TEST_ALL_CONCURRENCY = 3;
+
+export type ChipKind = "none" | "ok" | "fail";
+
+/** 行内芯片要画的东西：三态 + 一个"旧了"的标记。 */
+export interface ChipState {
+  kind: ChipKind;
+  /** 固定宽度里那一段文字。 */
+  label: string;
+  /** 5 分钟后为真：整块降到 .55。 */
+  dim: boolean;
+}
+
+/** 失败原因在芯片里只留一句短的：完整原文仍然在 title 与抽屉里。 */
+const CHIP_REASON_MAX = 8;
+
+/**
+ * 芯片里的短原因。
+ *
+ * 后端文案常带一次动作前缀（"连接失败：密码不正确"）：芯片上只留原因，
+ * 动作词由那个 ✗ 承担——一格固定宽度放不下两段话。
+ * 超过 8 个字就截断加省略号，绝不让文字撑破芯片、把整行挤歪。
+ */
+export function shortReason(reason: string): string {
+  const flat = reason.replace(/\s+/g, " ").trim();
+  if (flat === "") return "测试失败";
+  const colon = flat.indexOf("：");
+  const head = colon >= 0 ? flat.slice(0, colon) : "";
+  const body = colon >= 0 && head.endsWith("失败") ? flat.slice(colon + 1).trim() : flat;
+  const text = body === "" ? head : body;
+  const chars = [...text];
+  if (chars.length <= CHIP_REASON_MAX) return text;
+  return chars.slice(0, CHIP_REASON_MAX).join("") + "…";
+}
+
+/**
+ * 芯片状态机（纯函数，组件里不许再堆 if）。
+ *
+ * - 没测过 → 未测试（灰）；
+ * - 成功 → ✓ 123 ms（绿）；5 分钟后 dim=true，30 分钟后退回「未测试」；
+ * - 失败 → ✗ 短原因（红），**留到下一次测试**——失败是状态，不是快照。
+ *
+ * now 由调用方给（组件里是一个 30 秒重算一次的时钟），函数自己不读时钟才好单测。
+ */
+export function chipState(result: HostTestResult | undefined, now: number): ChipState {
+  if (result === undefined) return { kind: "none", label: "未测试", dim: false };
+  if (!result.ok) return { kind: "fail", label: "✗ " + shortReason(result.error ?? ""), dim: false };
+  if (now - result.at >= CHIP_STALE_AFTER_MS) return { kind: "none", label: "未测试", dim: false };
+  return {
+    kind: "ok",
+    label: "✓ " + String(result.ms ?? 0) + " ms",
+    dim: now - result.at >= CHIP_DIM_AFTER_MS,
+  };
+}
+
+/** 读屏播报原文：术语表里这个动作的结论就是「连通 ✓ / 连通 ✗」。 */
+export function announcementOf(result: HostTestResult | undefined): string {
+  if (result === undefined) return "";
+  if (result.ok) return "连通 ✓ " + String(result.ms ?? 0) + " ms";
+  return "连通 ✗ " + shortReason(result.error ?? "");
+}
+
+/**
+ * 收藏置顶：同一分组内收藏的排前面，其余保持宿主给的顺序。
+ * 用一次遍历分两堆再拼，不调用 sort——sort 的稳定性依赖引擎，而这里的顺序是用户认得的顺序。
+ */
+export function pinnedFirst<T extends { pinned?: boolean }>(list: readonly T[]): T[] {
+  const pinned: T[] = [];
+  const rest: T[] = [];
+  for (const item of list) {
+    if (item.pinned === true) pinned.push(item);
+    else rest.push(item);
+  }
+  return [...pinned, ...rest];
+}
+
+/** 抽屉里的一行：左边标签，右边值。 */
+export interface InspectFact {
+  label: string;
+  value: string;
+}
+
+/** 取不到就是取不到：写「未提供」，空白会被读成"还没加载完"。 */
+const MISSING = "未提供";
+
+/** MB → 数值 + 单位：过 1 GB 换成 GB 留一位小数，小容量照旧写 MB。 */
+function splitCapacity(mb: number): { value: string; unit: string } {
+  if (mb >= 1024) return { value: (mb / 1024).toFixed(1), unit: "GB" };
+  return { value: String(Math.round(mb)), unit: "MB" };
+}
+
+function osText(os: ProfileInspect["os"]): string {
+  if (os === undefined || typeof os.name !== "string" || os.name === "") return MISSING;
+  return typeof os.version === "string" && os.version !== "" ? os.name + " " + os.version : os.name;
+}
+
+function cpuText(cpu: ProfileInspect["cpu"]): string {
+  if (cpu === undefined || cpu.cores === undefined) return MISSING;
+  return String(cpu.cores) + " 核";
+}
+
+function memText(mem: ProfileInspect["mem"]): string {
+  if (mem === undefined || mem.totalMb === undefined || mem.usedMb === undefined) return MISSING;
+  const used = splitCapacity(mem.usedMb);
+  const total = splitCapacity(mem.totalMb);
+  // 两边单位相同就只写一次单位（"3.0 / 8.0 GB"），不写成"3.0 GB / 8.0 GB"
+  const pair =
+    used.unit === total.unit
+      ? used.value + " / " + total.value + " " + total.unit
+      : used.value + " " + used.unit + " / " + total.value + " " + total.unit;
+  const pct = mem.totalMb > 0 ? Math.round((mem.usedMb / mem.totalMb) * 100) : 0;
+  return pair + "（" + String(pct) + "%）";
+}
+
+/** 磁盘：一行摆完所有挂载点，用「·」分段（挂载点多的机器换行，标签列不会跟着漂）。 */
+function diskText(disk: ProfileInspect["disk"]): string {
+  if (disk === undefined || disk.length === 0) return MISSING;
+  const parts: string[] = [];
+  for (const item of disk) {
+    const mount = typeof item.mount === "string" ? item.mount : "";
+    if (mount === "") continue;
+    const pct =
+      item.pct ??
+      (item.sizeMb !== undefined && item.sizeMb > 0 && item.usedMb !== undefined
+        ? Math.round((item.usedMb / item.sizeMb) * 100)
+        : undefined);
+    parts.push(pct === undefined ? mount : mount + " " + String(pct) + "%");
+  }
+  return parts.length === 0 ? MISSING : parts.join(" · ");
+}
+
+/** 时钟文案：同一天只写时间，跨天才带上"月-日"——抽屉里横向空间紧。 */
+function clockText(at: number, now: number): string {
+  const then = new Date(at);
+  const today = new Date(now);
+  const time =
+    String(then.getHours()).padStart(2, "0") + ":" + String(then.getMinutes()).padStart(2, "0");
+  const sameDay =
+    then.getFullYear() === today.getFullYear() &&
+    then.getMonth() === today.getMonth() &&
+    then.getDate() === today.getDate();
+  if (sameDay) return time;
+  return String(then.getMonth() + 1).padStart(2, "0") + "-" + String(then.getDate()).padStart(2, "0") + " " + time;
+}
+
+/**
+ * 详情抽屉要展示的巡检事实：系统 / CPU 核数 / 内存 used÷total / 磁盘挂载点 / 上次测试时间。
+ * 纯函数：缺字段、格式、时间都只在这里定一次，组件只负责把行画出来。
+ */
+export function drawerRows(
+  data: ProfileInspect | undefined,
+  test: HostTestResult | undefined,
+  now: number,
+): InspectFact[] {
+  return [
+    { label: "系统", value: osText(data?.os) },
+    { label: "CPU", value: cpuText(data?.cpu) },
+    { label: "内存", value: memText(data?.mem) },
+    { label: "磁盘", value: diskText(data?.disk) },
+    { label: "上次测试", value: test === undefined ? "还没有测试过" : clockText(test.at, now) },
+  ];
+}
+
+/**
+ * 定并发跑一批任务（「测试全部」用它把并发压在 3，而不是一次全发出去）。
+ *
+ * 单台失败只记账在它自己身上：worker 抛错在这里被吃掉，
+ * 否则一台连不通会把后面排队的整批一起带走——那就成了"测试全部"最糟的形态。
+ */
+export async function runWithConcurrency<T>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  const width = Math.max(1, Math.min(Math.floor(limit) || 1, items.length));
+  let cursor = 0;
+  const take = (): T | undefined => {
+    if (cursor >= items.length) return undefined;
+    const item = items[cursor];
+    cursor += 1;
+    return item;
+  };
+  const lane = async (): Promise<void> => {
+    for (let item = take(); item !== undefined; item = take()) {
+      try {
+        await worker(item);
+      } catch {
+        // 这一台失败了：它的芯片会显示 ✗，其余各台照常跑完
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: width }, () => lane()));
 }
 
 /** GET /security/refs 的响应形态：只有 ref 名字（profile:<id>），永远不含密钥。 */
@@ -299,11 +536,24 @@ export function HostListView({ onSelect, onManualConnect, refreshKey }: HostList
   const [editingId, setEditingId] = useState<string | undefined>(undefined);
   /** 正在测试连接的主机 id：请求中该行按钮禁用。 */
   const [testingId, setTestingId] = useState<string | undefined>(undefined);
-  /** 测试结论在行内保留 10 秒后自动消失：它是快照，不是状态。 */
-const TEST_RESULT_TTL_MS = 10000;
-
-/** 每台主机最近一次测试结果，行内显示「连通 ✓ 123 ms」或错误原文。 */
-  const [testResults, setTestResults] = useState<Record<string, { ok: boolean; text: string }>>({});
+  /**
+   * 每台主机最近一次测试结论。
+   *
+   * **它是状态，不是快照**：失败留到下一次测试有结论为止；成功由 chipState 按
+   * 5 分钟（变暗）/ 30 分钟（回落到未测试）两道闸门收口——所以这里不再挂
+   * "10 秒后自动删除"的定时器，那套做法让一次失败在下一次测试之前就消失了。
+   */
+  const [testResults, setTestResults] = useState<Record<string, HostTestResult>>({});
+  /** 「测试全部」的进度；undefined = 没有在跑（按钮据此禁用并显示进度）。 */
+  const [bulk, setBulk] = useState<{ done: number; total: number } | undefined>(undefined);
+  /** 同一帧连点两下时 state 还没落地：重入判据用 ref，state 只负责画进度。 */
+  const bulkRunRef = useRef(false);
+  /** 芯片的时钟：5 分钟变暗 / 30 分钟回落靠它定时重算（一个节拍管全部主机）。 */
+  const [now, setNow] = useState(() => Date.now());
+  /** 巡检抽屉：打开的是哪台主机，以及这一次巡检的进展。 */
+  const [inspect, setInspect] = useState<
+    { profileId: string; loading: boolean; data?: ProfileInspect; error?: string } | undefined
+  >(undefined);
   /** 已折叠的分组 **id**：存在 sessionStorage 里，刷新页面仍然是折叠的。 */
   const [collapsedGroups, setCollapsedGroups] = useState<string[]>(readCollapsedGroups);
   /** 颜色 POST 排成一条队：拖色板会连发多次 onChange，串行写才不会彼此踩掉宿主的原子写。 */
@@ -344,17 +594,14 @@ const TEST_RESULT_TTL_MS = 10000;
   // 分组同理：改名后弹框里显示的是新名字
   const pendingGroup = groupRows.find((item) => item.id === pendingFolderId);
   /**
-   * 「连通 ✓ 123 ms」是**一次性测量**，不是状态：留着会误导（一分钟前的延迟不代表现在可达），
-   * 也白占一行高度。每台主机各一个定时器，重测会重置，卸载统一清。
+   * 芯片的时间闸门只需要一个节拍：5 分钟变暗、30 分钟回落到「未测试」。
+   * 每台主机各挂一个 setTimeout，在"测试全部"之后会堆出 N 个定时器，
+   * 而它们判的是同一个"现在"——所以只留这一个。
    */
-  const testTimerRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
-  useEffect(
-    () => () => {
-      for (const timer of Object.values(testTimerRef.current)) clearTimeout(timer);
-      testTimerRef.current = {};
-    },
-    [],
-  );
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), CHIP_TICK_MS);
+    return () => clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     ensureUniterminalCss();
@@ -757,46 +1004,135 @@ async function previewImport(): Promise<void> {
     }
   }
 
-  /** 测试连接：后端建一条临时连接再立刻关掉，这里只显示结论。 */
-  async function testConnection(profile: HostProfile): Promise<void> {
-    const record = (result: { ok: boolean; text: string }): void => {
-      setTestResults((current) => ({ ...current, [profile.id]: result }));
-      const previous = testTimerRef.current[profile.id];
-      if (previous !== undefined) clearTimeout(previous);
-      testTimerRef.current[profile.id] = setTimeout(() => {
-        delete testTimerRef.current[profile.id];
-        setTestResults((current) => {
-          const next = { ...current };
-          delete next[profile.id];
-          return next;
-        });
-      }, TEST_RESULT_TTL_MS);
-    };
-    setTestingId(profile.id);
-    setTestResults((current) => {
-      const next = { ...current };
-      delete next[profile.id];
-      return next;
-    });
+  /** 记一次结论：结论留存（不再 10 秒后消失），同时把芯片的时钟推到"现在"。 */
+  function recordTest(profileId: string, result: HostTestResult): HostTestResult {
+    setTestResults((current) => ({ ...current, [profileId]: result }));
+    setNow(Date.now());
+    return result;
+  }
+
+  /**
+   * 测试连接：后端建一条临时连接再立刻关掉，这里把结论记成状态。
+   *
+   * rowFeedback=false 是「测试全部」进来的：行内按钮不跟着三台一起闪，
+   * 进度写在工具条那颗按钮上，行里看芯片。
+   */
+  async function testConnection(profile: HostProfile, rowFeedback = true): Promise<HostTestResult> {
+    if (rowFeedback) setTestingId(profile.id);
     try {
       const result = await api.post<TestConnectionResponse>("/api/uniterminal/profiles/test", {
         id: profile.id,
       });
       if (!result.ok) {
-        record({ ok: false, text: "连通 ✗ " + testFailureText(result.error) });
-        return;
+        return recordTest(profile.id, { ok: false, error: testFailureText(result.error), at: Date.now() });
       }
       const payload = result.data;
       if (payload.ok === true) {
-        record({ ok: true, text: "连通 ✓ " + String(payload.ms ?? 0) + " ms" });
+        return recordTest(profile.id, { ok: true, ms: payload.ms ?? 0, at: Date.now() });
+      }
+      return recordTest(profile.id, {
+        ok: false,
+        error: String(payload.error ?? "未知错误"),
+        at: Date.now(),
+      });
+    } catch (error) {
+      return recordTest(profile.id, { ok: false, error: errorText(error), at: Date.now() });
+    } finally {
+      if (rowFeedback) setTestingId(undefined);
+    }
+  }
+
+  /**
+   * 测试全部：最多 3 台并发，进度写在按钮上，跑的时候按钮禁用。
+   * 重入靠 bulkRunRef 挡：同一帧里连点两下时 state 还没来得及变成"在跑"。
+   */
+  async function testAll(): Promise<void> {
+    if (bulkRunRef.current) return;
+    if (profiles.length === 0) {
+      setNotice("列表里还没有主机：先添加主机再测试");
+      return;
+    }
+    bulkRunRef.current = true;
+    setBulk({ done: 0, total: profiles.length });
+    clear();
+    try {
+      await runWithConcurrency(profiles, TEST_ALL_CONCURRENCY, async (profile) => {
+        await testConnection(profile, false);
+        setBulk((current) =>
+          current === undefined ? current : { done: current.done + 1, total: current.total },
+        );
+      });
+      setOk("已测试 " + String(profiles.length) + " 台主机");
+    } finally {
+      bulkRunRef.current = false;
+      setBulk(undefined);
+    }
+  }
+
+  /**
+   * 收藏切换：先改本地（星标与置顶排序立刻生效），再把整条存档回写。
+   * 回写失败就退回原值——界面不能停在一个没能保存的收藏上。
+   */
+  async function togglePinned(profile: HostProfile): Promise<void> {
+    const next = profile.pinned !== true;
+    const apply = (value: boolean): void => {
+      setProfiles((current) =>
+        current.map((item) => (item.id === profile.id ? { ...item, pinned: value } : item)),
+      );
+    };
+    apply(next);
+    clear();
+    try {
+      const result = await api.post<{ profile?: HostProfile; error?: string }>(
+        "/api/uniterminal/profiles",
+        // 整条回写：ProfileStore.upsert 是整条替换，只回传改动字段会静默清掉 auth / remember / proxyJump
+        { profile: { ...profile, pinned: next } },
+      );
+      if (!result.ok) {
+        apply(!next);
+        setNotice("更新收藏失败：" + result.error.message);
+      }
+    } catch (error) {
+      apply(!next);
+      setNotice("更新收藏失败：" + errorText(error));
+    }
+  }
+
+  /** 抽屉关掉之后回来的响应要丢掉：用户已经不看这一台了，别把抽屉又打开。 */
+  function settleInspect(
+    profileId: string,
+    next: { loading: boolean; data?: ProfileInspect; error?: string },
+  ): void {
+    setInspect((current) =>
+      current !== undefined && current.profileId === profileId ? { profileId, ...next } : current,
+    );
+  }
+
+  /** 巡检：POST /profiles/inspect 打一次只读采集，结果进抽屉。 */
+  async function runInspect(profileId: string): Promise<void> {
+    setInspect({ profileId, loading: true });
+    try {
+      const result = await api.post<ProfileInspect>("/api/uniterminal/profiles/inspect", {
+        id: profileId,
+      });
+      if (!result.ok) {
+        settleInspect(profileId, { loading: false, error: result.error.message });
         return;
       }
-      record({ ok: false, text: "连通 ✗ " + String(payload.error ?? "未知错误") });
+      const payload = result.data;
+      if (payload.ok !== true) {
+        settleInspect(profileId, { loading: false, error: payload.error ?? "未知错误" });
+        return;
+      }
+      settleInspect(profileId, { loading: false, data: payload });
     } catch (error) {
-      record({ ok: false, text: "连通 ✗ " + String(error) });
-    } finally {
-      setTestingId(undefined);
+      settleInspect(profileId, { loading: false, error: errorText(error) });
     }
+  }
+
+  /** 点芯片：先开抽屉（立刻给出"正在巡检"），再发请求。 */
+  function openInspect(profile: HostProfile): void {
+    void runInspect(profile.id);
   }
 
   function select(profile: HostProfile): void {
@@ -838,12 +1174,42 @@ async function previewImport(): Promise<void> {
   }
 
   const groupIds = new Set(groupRows.map((node) => node.id));
-  const rootProfiles = profiles.filter((profile) => groupIdOf(profile) === null);
+  // 收藏置顶：同一分组内收藏的排前面，其余保持宿主给的顺序（每个分组各算一次）
+  const rootProfiles = pinnedFirst(profiles.filter((profile) => groupIdOf(profile) === null));
   // 指向已不存在分组的主机：不隐藏也不猜它该去哪，直接摆回根层
-  const strays = profiles.filter((profile) => {
-    const id = groupIdOf(profile);
-    return id !== null && !groupIds.has(id);
-  });
+  const strays = pinnedFirst(
+    profiles.filter((profile) => {
+      const id = groupIdOf(profile);
+      return id !== null && !groupIds.has(id);
+    }),
+  );
+
+  /**
+   * 行内状态芯片：状态机在 chipState（纯函数，带单测），这里只管把它画出来。
+   * 颜色只表达结论（绿 / 红），没测过与"变旧"都靠不透明度说话。
+   */
+  const chipButton = (profile: HostProfile) => {
+    const chip = chipState(testResults[profile.id], now);
+    return (
+      <button
+        type="button"
+        className="uniterminal-status-chip"
+        style={{
+          color: chip.kind === "ok" ? COLOR_SUCCESS : chip.kind === "fail" ? COLOR_DANGER : "inherit",
+          opacity: chip.kind === "none" ? 0.62 : chip.dim ? 0.55 : 1,
+        }}
+        aria-label={"巡检详情：" + profile.name + "，" + chip.label}
+        title={
+          testResults[profile.id] === undefined
+            ? "还没有测试过这台主机（点开可以巡检）"
+            : announcementOf(testResults[profile.id]) + "（点开查看巡检详情）"
+        }
+        onClick={() => openInspect(profile)}
+      >
+        {chip.label}
+      </button>
+    );
+  };
 
   const row = (profile: HostProfile, depth: number) => (
     <div key={profile.id} className="uniterminal-col" style={{ gap: 4 }}>
@@ -945,6 +1311,25 @@ async function previewImport(): Promise<void> {
         </button>
         {/* 弹性占位符把动作按钮顶到最右：窗口拉宽时按钮始终贴右侧，不会飘到中间 */}
         <span aria-hidden="true" className="uniterminal-grow" />
+        {/* 收藏星标：★/☆ 是同一对字形，宽度一致，切换时行内不会抖。
+            可访问名固定为「收藏：<主机>」，状态交给 aria-pressed——
+            切换按钮的读法就是「收藏：web-01，已按下 / 未按下」，
+            一串光秃秃的 ★ 也分不出对象（读屏按按钮浏览时尤其明显）。 */}
+        <button
+          type="button"
+          className="uniterminal-favorite"
+          aria-pressed={profile.pinned === true}
+          aria-label={"收藏：" + profile.name}
+          title={
+            profile.pinned === true
+              ? "已收藏：这台主机在分组里排在前面（点一下取消）"
+              : "收藏：收藏的主机在所在分组里排在前面"
+          }
+          onClick={() => void togglePinned(profile)}
+        >
+          {profile.pinned === true ? "★" : "☆"}
+        </button>
+        {chipButton(profile)}
         {/* 行内只留"连接"和"测试"：编辑/移入分组/删除收进右键菜单 */}
         <button
           type="button"
@@ -1030,21 +1415,13 @@ async function previewImport(): Promise<void> {
           </div>
         </div>
       )}
-      {/* 「测试连接」的结果：B5 之前这处也完全静音——成功的延迟与失败的原文都只写进 DOM，
-          读屏用户按「测试」之后什么也听不到。
-          一个常驻容器就够：这是次要信息，成功与失败都不该打断用户（status / polite），
-          不按成功失败拆双容器。容器常驻、条件只决定里面的文字。 */}
+      {/* 测试结论的播报通道（B5）：可见的那一份已经由上面的芯片常驻承担，
+          这里只留**只给读屏**的一句话——同一个结论在行里再显示一遍就是重复。
+          容器照旧常驻、条件只决定里面的文字，读屏才收得到"这次测出了什么"。
+          （这是次要信息：成功与失败都走 polite，不按成功失败拆双容器。） */}
       <div {...noticeLiveProps("ok")} className="uniterminal-live">
         {testResults[profile.id] !== undefined && (
-          <div
-            className={testResults[profile.id]?.ok === true ? "uniterminal-hint" : "uniterminal-notice"}
-            style={{
-              paddingLeft: depth * 14 + 14,
-              color: testResults[profile.id]?.ok === true ? COLOR_SUCCESS : COLOR_DANGER,
-            }}
-          >
-            {testResults[profile.id]?.text}
-          </div>
+          <div className="uniterminal-live-sr">{announcementOf(testResults[profile.id])}</div>
         )}
       </div>
     </div>
@@ -1077,6 +1454,16 @@ async function previewImport(): Promise<void> {
           }}
         >
           新建分组
+        </button>
+        {/* 测试全部：列表级动作，一批测完再回来看行内芯片。
+            跑的时候按钮禁用并把进度写在按钮上——重复点击不重入（另有 bulkRunRef 兜同一帧的连点）。 */}
+        <button
+          type="button"
+          disabled={busy || bulk !== undefined}
+          title="按最多 3 台并发测一遍列表里的主机：单台失败只记在它自己的芯片上"
+          onClick={() => void testAll()}
+        >
+          {bulk === undefined ? "测试全部" : "测试全部 " + String(bulk.done) + "/" + String(bulk.total)}
         </button>
         {/* 搜索：主机名 / 地址 / 分组名。主机多时靠它定位，而不是用眼睛扫 */}
         <span className="uniterminal-search">
@@ -1249,6 +1636,56 @@ async function previewImport(): Promise<void> {
           </div>
         </div>
       )}
+      {/* 巡检详情抽屉：复用 .uniterminal-overlay 通道（面板本身是定位上下文，弹层 absolute inset:0），
+          底色来自共享的「浮层表面」规则（Canvas + 主题渐变），这里一条背景都不写。
+          加载中与失败各有明确文案：抽屉里最糟的是"一片空白，不知道它还在不在跑"。 */}
+      {inspect !== undefined &&
+        (() => {
+          const target = profiles.find((item) => item.id === inspect.profileId);
+          if (target === undefined) return null;
+          return (
+            <div className="uniterminal-overlay">
+              <div className="uniterminal-overlay-panel">
+                <div>{"主机 " + target.name}</div>
+                {inspect.loading && <div className="uniterminal-hint">正在巡检这台主机…</div>}
+                {!inspect.loading && inspect.error !== undefined && (
+                  <div className="uniterminal-notice">{"巡检失败：" + inspect.error}</div>
+                )}
+                {!inspect.loading && inspect.error === undefined && (
+                  <div className="uniterminal-col" style={{ gap: 2 }}>
+                    {drawerRows(inspect.data, testResults[target.id], now).map((fact) => (
+                      <div key={fact.label} className="uniterminal-inspect-row">
+                        <span className="uniterminal-inspect-label">{fact.label}</span>
+                        <span className="uniterminal-inspect-value">{fact.value}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <div className="uniterminal-row">
+                  <button
+                    type="button"
+                    disabled={inspect.loading}
+                    title="重新采集一次这台主机的系统、CPU、内存与磁盘信息"
+                    onClick={() => void runInspect(target.id)}
+                  >
+                    重新巡检
+                  </button>
+                  <button
+                    type="button"
+                    disabled={inspect.loading || testingId === target.id}
+                    title="建一条临时连接后立刻断开：结论会同时更新行内芯片"
+                    onClick={() => void testConnection(target)}
+                  >
+                    测试连接
+                  </button>
+                  <button type="button" onClick={() => setInspect(undefined)}>
+                    关闭
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
       {!loaded && <p className="uniterminal-hint">加载主机列表…</p>}
       {loaded && profiles.length === 0 && groupRows.length === 0 && (
         <p className="uniterminal-hint">还没有主机：点上面的「从 ~/.ssh/config 导入」「添加主机」或「新建分组」。</p>
@@ -1258,7 +1695,9 @@ async function previewImport(): Promise<void> {
         {groupRows.map((node) => {
           // 成员 = 直接挂着这一组 id 的主机（子分组是另一行，不在这里重复）
           // 过滤生效时只留命中的主机
-          const members = profiles.filter((profile) => profile.groupId === node.id && (!filtering || filter.hostIds.has(profile.id)));
+          const members = pinnedFirst(
+            profiles.filter((profile) => profile.groupId === node.id && (!filtering || filter.hostIds.has(profile.id))),
+          );
           const label = node.path.join(" / ");
           const collapsed = collapsedGroups.includes(node.id);
           const nodeColor = node.color;

@@ -1050,3 +1050,71 @@
 .uniterminal-pane .uniterminal-file-name:hover:not(:disabled) {
   background: transparent;
 }
+
+/* ===== 资产化第二段：收藏星标 / 状态芯片 / 巡检抽屉（只追加，不改上面任何一条规则）===== */
+
+/* 收藏星标：★ 与 ☆ 是同一对字形，宽度本来就一致；这里再钉死一个小方块，
+   让它在"切换收藏"前后不因为字宽变化而挪动，右侧芯片与动作按钮也就不会跟着漂。
+   选择器带 .uniterminal-pane 前缀与 button：.uniterminal-pane button 是 (0,1,1)，
+   单类 (0,1,0) 写的 align-self / padding 会是一条静默失效的死声明。 */
+.uniterminal-pane button.uniterminal-favorite {
+  flex: 0 0 auto;
+  width: 20px;
+  min-width: 20px;
+  box-sizing: border-box;
+  padding: 2px 0;
+  align-self: center;
+  text-align: center;
+}
+
+/* 行内状态芯片：**固定宽度**是这一块的契约——「未测试」三个字与「✗ 密码不正确」长度差一倍，
+   不定宽的话每一行右侧的动作按钮都会随文字长短左右跳。超长原因由省略号收住，
+   完整原文在 title 与巡检抽屉里。
+   选择器 (0,2,1)：压过 .uniterminal-pane button（(0,1,1)）的药丸内边距与 align-self。 */
+.uniterminal-pane button.uniterminal-status-chip {
+  flex: 0 0 auto;
+  width: 92px;
+  min-width: 92px;
+  box-sizing: border-box;
+  padding: 2px 6px;
+  align-self: center;
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 巡检抽屉的每一行：标签定宽一列，值跟在后面折行。
+   磁盘挂载点多的时候值会占好几行，标签列不能跟着上下漂。 */
+.uniterminal-inspect-row {
+  display: flex;
+  gap: var(--ut-space-2);
+  align-items: baseline;
+  font-size: var(--ut-font-sm);
+}
+
+.uniterminal-inspect-label {
+  flex: 0 0 auto;
+  width: 9ch;
+  opacity: 0.75;
+}
+
+.uniterminal-inspect-value {
+  flex: 1 1 auto;
+  min-width: 0;
+  word-break: break-word;
+}
+
+/* 只给读屏的播报文本：测试结论的**可见**那一份已经由行内芯片常驻承担，
+   这里再显示一遍就是同一句话说两次。用 1px + clip-path 而不是 display / visibility：
+   后两者会把节点移出无障碍树，"内容变化"根本播不出去——整条 live region 就白挂了。
+   （与 .uniterminal-live:empty 同一套写法，那条处理的是"空容器不占位"。） */
+.uniterminal-live-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
