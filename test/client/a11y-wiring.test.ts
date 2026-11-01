@@ -280,17 +280,24 @@ describe("第四段：「⋯」的过渡与其它按钮一致（CSS）", () => {
   });
 });
 
-describe("第四段：主机行的「连接」「测试」读得出是哪台主机", () => {
-  it("两个按钮都带主机名，可见文字一个字都没动", async () => {
+describe("第四段：主机行的「连接」与状态芯片读得出是哪台主机", () => {
+  it("行内两个控件都带主机名；测试入口不再占一行里的第二个按钮", async () => {
     const source = await read("../../src/client/HostListView.tsx");
 
-    expect(source).toContain('aria-label={"测试连接：" + profile.name}');
     expect(source).toContain('aria-label={"连接：" + profile.name}');
+    expect(source).toContain('aria-label={"收藏：" + profile.name}');
+    expect(source).toContain('aria-label={"巡检详情：" + profile.name + "，" + chip.label}');
     // 术语表（docs/copy-guide.md）：叫「测试连接」，不是「连接测试」
     expect(source).not.toContain("连接测试");
-    // 可见文字不变：仍然是「测试」（进行中「测试中…」）与「连接」
-    expect(source).toContain('{testingId === profile.id ? "测试中…" : "测试"}');
+    // 行内不再有「测试」按钮：它和芯片上的「未测试」读起来像两件事，其实指向同一动作
+    expect(source).not.toContain('{testingId === profile.id ? "测试中…" : "测试"}');
     expect(source).toMatch(/>\s*连接\s*<\/button>/);
+  });
+
+  it("测试仍然可达：⋯ 菜单与巡检抽屉各有一处「测试连接」", async () => {
+    const source = await read("../../src/client/HostListView.tsx");
+    expect(source).toContain('{ label: "测试连接", onSelect: () => void testConnection(target) }');
+    expect(source).toMatch(/>\s*测试连接\s*<\/button>/);
   });
 });
 

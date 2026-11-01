@@ -213,7 +213,9 @@ describe("「测试连接」的结果进 live region（B5：这处以前完全�
     expect(screen.getAllByRole("status").length).toBeGreaterThan(0);
 
     // 可访问名按 docs/copy-guide.md 的术语写成「测试连接：<主机名>」，可见文字仍是「测试」
-    await user.click(within(hostRow("web-01")).getByRole("button", { name: "测试连接：web-01" }));
+    // 行内的「测试」按钮已删（与芯片上的「未测试」重复），改从 ⋯ 菜单触发同一动作
+    await user.click(within(hostRow("web-01")).getByRole("button", { name: "更多操作：web-01" }));
+    await user.click(await screen.findByRole("menuitem", { name: "测试连接" }));
 
     await waitFor(() => {
       const regions = screen.getAllByRole("status");

@@ -54,16 +54,16 @@ describe("① 行内状态芯片：四态都在纯函数里，组件只负责画
     expect(source).toContain('label: "✗ " + shortReason(result.error ?? "")');
   });
 
-  it("芯片在行内右侧、动作按钮左边（星标 → 芯片 → 测试 → 连接）", async () => {
+  it("芯片在行内右侧、连接按钮左边（星标 → 芯片 → 连接）", async () => {
     const source = await readSource();
     const growAt = source.indexOf('<span aria-hidden="true" className="uniterminal-grow" />');
     const starAt = source.indexOf('className="uniterminal-favorite"');
     const chipAt = source.indexOf("{chipButton(profile)}");
-    const testAt = source.indexOf("disabled={busy || testingId === profile.id}");
+    const connectAt = source.indexOf("aria-label={\"连接：\" + profile.name}");
     expect(growAt).toBeGreaterThan(-1);
     expect(starAt).toBeGreaterThan(growAt);
     expect(chipAt).toBeGreaterThan(starAt);
-    expect(testAt).toBeGreaterThan(chipAt);
+    expect(connectAt).toBeGreaterThan(chipAt);
   });
 
   it("10 秒后自动消失那套不能再回来：结论是状态", async () => {

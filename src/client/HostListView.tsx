@@ -1340,16 +1340,8 @@ async function previewImport(): Promise<void> {
         </button>
         {chipButton(profile)}
         {/* 行内只留"连接"和"测试"：编辑/移入分组/删除收进右键菜单 */}
-        <button
-          type="button"
-          disabled={busy || testingId === profile.id}
-          // 读屏按「按钮列表」浏览时，一串「测试 测试 测试」分不清是哪台主机
-          aria-label={"测试连接：" + profile.name}
-          title="建一条临时连接后立刻断开：不进会话列表，也不占终端"
-          onClick={() => void testConnection(profile)}
-        >
-          {testingId === profile.id ? "测试中…" : "测试"}
-        </button>
+        {/* 行内不再有「测试」按钮：它和左边芯片上的「未测试」读起来是两件事，
+            其实都指向同一动作。测试仍在三处可达——芯片（进抽屉）、⋯ 菜单、工具条的「测试全部」。 */}
         <button
           type="button"
           style={{ color: COLOR_SUCCESS }}
@@ -1707,7 +1699,10 @@ async function previewImport(): Promise<void> {
         {favorites.length > 0 && (
           <div className="uniterminal-col" style={{ gap: 2 }}>
             <div className="uniterminal-favorites-head">
-              <StarIcon filled={true} />
+              {/* 与行内星标同一个琥珀色：它是"收藏"这个概念的标记，不是普通文字 */}
+              <span style={{ color: COLOR_FAVORITE, display: "flex" }}>
+                <StarIcon filled={true} />
+              </span>
               <span>收藏</span>
               <span className="uniterminal-small">· {favorites.length} 台</span>
             </div>

@@ -8,12 +8,13 @@ import { describe, expect, it } from "vitest";
  * 编辑 / 移入分组 / 删除 收进**右键菜单**。
  */
 describe("host row actions (M57)", () => {
-  it("keeps only connect and test inline", async () => {
+  it("keeps only connect inline (test moved into the menu and the drawer)", async () => {
     const list = await readFile(new URL("../../src/client/HostListView.tsx", import.meta.url), "utf8");
 
-    // 行内按钮里必须有「连接」与「测试」（换行符不作要求，只要求是按钮标签）
     expect(list).toMatch(/>\s*连接\s*<\/button>/);
-    expect(list).toContain("{testingId === profile.id ? \"测试中…\" : \"测试\"}");
+    // 行内的「测试」按钮已删除：它与芯片上的「未测试」重复，且把行撑宽
+    expect(list).not.toContain("{testingId === profile.id ? \"测试中…\" : \"测试\"}");
+    expect(list).toContain('{ label: "测试连接", onSelect: () => void testConnection(target) }');
     // 便捷入口：连接按钮与单击主机走同一条路径
     expect(list).toContain("onClick={() => onSelect(profile, rememberedIds.includes(profile.id))}");
   });
