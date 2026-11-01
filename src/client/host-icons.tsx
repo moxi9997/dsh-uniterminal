@@ -25,6 +25,21 @@ const BASE = {
   style: { display: "block" },
 };
 
+/**
+ * 五角星：收藏用。
+ *
+ * 不用 ★ / ☆ 字形：那两个字符的尖端很锐（不同字体的胖瘦还不一致），在 20px 的
+ * 小方块里看起来"扎手"。这里改成描边圆角（strokeLinejoin: round 已由 BASE 提供），
+ * 尖角被磨圆，点起来更柔和；收藏后填充实心。
+ */
+export function StarIcon({ filled }: { filled: boolean }): ReactElement {
+  return (
+    <svg {...BASE} fill={filled ? "currentColor" : "none"}>
+      <path d="M12 3.2l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17.2l-5.4 2.9 1-6.1-4.4-4.3 6.1-.9z" />
+    </svg>
+  );
+}
+
 /** 盾牌 + 镂空对勾：凭据文件里已经存有这台主机的口令。 */
 export function ShieldCheckIcon(): ReactElement {
   return (

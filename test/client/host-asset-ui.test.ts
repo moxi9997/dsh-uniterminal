@@ -162,8 +162,27 @@ describe("④ 收藏置顶", () => {
     expect(source).toContain('aria-label={"收藏：" + profile.name}');
     // 动作交给 aria-pressed：切换按钮的读法就是"收藏：web-01，已按下 / 未按下"
     expect(source).toContain("aria-pressed={profile.pinned === true}");
-    expect(source).toContain('{profile.pinned === true ? "★" : "☆"}');
+    // 圆角星图标而不是 ★/☆ 字形：字形尖端太锐，不同机器胖瘦还不一致
+    expect(source).toContain("<StarIcon filled={profile.pinned === true} />");
+    // 收藏后只染色（琥珀），不加底色——一行里已经有芯片和按钮两个方块了
+    expect(source).toContain("color: profile.pinned === true ? COLOR_FAVORITE : \"inherit\"");
     expect(source).toContain("onClick={() => void togglePinned(profile)}");
+  });
+
+  it("有一处「收藏」汇总区，位置在根层主机与分组之前", async () => {
+    const source = await readFile(new URL("../../src/client/HostListView.tsx", import.meta.url), "utf8");
+
+    // 只在有收藏时才出现：空区块占着首屏是最没意义的一行
+    expect(source).toMatch(/\{favorites\.length > 0 && \(/);
+    expect(source).toContain('className="uniterminal-favorites-head"');
+    // 同一台主机在收藏区与自己的分组里各出现一次是刻意的，不能靠"去重"看起来少一半
+    expect(source).toMatch(/\{favorites\.map\(\(profile\) => row\(profile, 0\)\)\}/);
+    // 必须排在滚动容器的开头：收藏要随点随到，而不是藏在列表末尾
+    const scroller = source.indexOf('className="uniterminal-col uniterminal-fill"');
+    const favorites = source.indexOf("favorites.length > 0 && (");
+    const rootRows = source.indexOf("rootProfiles.filter((profile) => !filtering");
+    expect(favorites).toBeGreaterThan(scroller);
+    expect(favorites).toBeLessThan(rootRows);
   });
 
   it("三个渲染位置各排一次序：收藏的在同一分组里排前面", async () => {

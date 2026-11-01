@@ -26,6 +26,13 @@ export const COLOR_SUCCESS = "var(--dsw-alias-label-success, #3fb950)";
 export const COLOR_WARNING = "var(--dsw-alias-label-warning, #d9a536)";
 /** 危险 / 失败 / 破坏性操作。 */
 export const COLOR_DANGER = "var(--dsw-alias-label-error, #e5534b)";
+
+/**
+ * 收藏星标：琥珀色。没有专门的 favorite 别名，复用 warning 的主题变量——
+ * 它是唯一在明暗两套主题下都稳定的黄，也不会和成功绿 / 危险红撞色。
+ * 只是借它的色相，不表示"警告"。
+ */
+export const COLOR_FAVORITE = "var(--dsw-alias-label-warning, #d9a536)";
 /** 信息 / 中性强调。 */
 export const COLOR_INFO = "var(--dsw-alias-label-info, #5a8dee)";
 

@@ -108,7 +108,8 @@ describe("行内状态芯片（真 DOM）", () => {
     // 芯片是常驻状态：一次测试之后它自己变成结论，不再 10 秒后消失
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "巡检详情：web-01，✓ 123 ms" })).toBeDefined();
-      expect(screen.getByRole("button", { name: "巡检详情：db-01，✓ 123 ms" })).toBeDefined();
+      // db-01 是收藏主机：收藏区一份、它自己的分组里一份，两份的芯片是同一个结论
+      expect(screen.getAllByRole("button", { name: "巡检详情：db-01，✓ 123 ms" })).toHaveLength(2);
     });
     // 跑完按钮回到可点状态，并给一句成功反馈（失败的那台由它自己的芯片说话）
     expect(screen.getByRole("button", { name: "测试全部" }).hasAttribute("disabled")).toBe(false);
@@ -165,7 +166,8 @@ describe("巡检详情抽屉（真 DOM）", () => {
     control.inspectError = "无法读取这台主机的系统信息";
     await renderList();
 
-    await user.click(screen.getByRole("button", { name: "巡检详情：db-01，未测试" }));
+    // db-01 被收藏了，两处各有一个芯片；点哪一份都能打开同一份巡检抽屉
+    await user.click(screen.getAllByRole("button", { name: "巡检详情：db-01，未测试" })[0]!);
 
     expect(await screen.findByText("巡检失败：无法读取这台主机的系统信息")).toBeDefined();
     // 失败时也要能把抽屉关掉：动作按钮一直都在
@@ -181,21 +183,32 @@ describe("收藏置顶（真 DOM）", () => {
     await renderList();
 
     // 收藏过的先渲染成 ★（命中列表里 pinned: true 的 db-01）
-    const pinnedStar = screen.getByRole("button", { name: "收藏：db-01" });
+    // 收藏区与分组里各有一个星标，两个都必须是已按下——状态只有一份，渲染有两处
+    const pinnedStars = screen.getAllByRole("button", { name: "收藏：db-01" });
+    expect(pinnedStars).toHaveLength(2);
+    const pinnedStar = pinnedStars[0]!;
     expect(pinnedStar.getAttribute("aria-pressed")).toBe("true");
-    expect(pinnedStar.textContent).toBe("★");
+    // 圆角星是 SVG（文字内容为空），实心与否由 fill 表达；收藏时再染成琥珀色
+    expect(pinnedStar.querySelector("svg")).not.toBeNull();
+    expect(pinnedStar.querySelector("svg")!.getAttribute("fill")).toBe("currentColor");
+    expect(pinnedStar.style.color).not.toBe("");
 
     const star = screen.getByRole("button", { name: "收藏：web-01" });
     expect(star.getAttribute("aria-pressed")).toBe("false");
-    expect(star.textContent).toBe("☆");
+    expect(star.querySelector("svg")).not.toBeNull();
+    expect(star.querySelector("svg")!.getAttribute("fill")).toBe("none");
 
     await user.click(star);
 
-    // 本地立刻切换（不等回写），并且回写的请求里 pinned 是 true
+    // 本地立刻切换（不等回写）。收藏之后这台主机多了一份（收藏区），
+    // 所以查的是"所有同名星标"：两处都必须显示已收藏——状态只有一份，渲染有两处。
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "收藏：web-01" }).getAttribute("aria-pressed")).toBe("true");
+      const stars = screen.getAllByRole("button", { name: "收藏：web-01" });
+      expect(stars).toHaveLength(2);
+      for (const item of stars) expect(item.getAttribute("aria-pressed")).toBe("true");
     });
-    expect(screen.getByRole("button", { name: "收藏：web-01" }).textContent).toBe("★");
+    const afterPin = screen.getAllByRole("button", { name: "收藏：web-01" });
+    expect(afterPin[0]!.querySelector("svg")!.getAttribute("fill")).toBe("currentColor");
     const write = control.calls.find((call) => call.path === "/api/uniterminal/profiles");
     expect(JSON.stringify(write?.body)).toContain('"pinned":true');
     expect(JSON.stringify(write?.body)).toContain('"id":"p1"');

@@ -6,7 +6,7 @@ import { ContextMenu } from "./context-menu.js";
 import { menuAnchor, type MenuAnchor } from "./menu-anchor.js";
 import { filterHosts } from "./host-filter.js";
 import { SelectField } from "./select-field.js";
-import { KeyIcon, SearchIcon, ShieldCheckIcon } from "./host-icons.js";
+import { KeyIcon, SearchIcon, ShieldCheckIcon, StarIcon } from "./host-icons.js";
 import { useNotice, noticeClassName, noticeLiveProps } from "./notice.js";
 import {
   buildGroupTree,
@@ -21,6 +21,7 @@ import { reportClient } from "./report.js";
 import { ensureUniterminalCss } from "./inject-css.js";
 import {
   COLOR_DANGER,
+  COLOR_FAVORITE,
   COLOR_SUCCESS,
   GROUP_COLOR_FALLBACK,
   KEY_ICON_COLOR,
@@ -187,7 +188,9 @@ const CHIP_REASON_MAX = 8;
  * 超过 8 个字就截断加省略号，绝不让文字撑破芯片、把整行挤歪。
  */
 export function shortReason(reason: string): string {
-  const flat = reason.replace(/\s+/g, " ").trim();
+  // 后端的错误消息形如 "uniterminal: connection timed out …"：前缀是给我们自己看的，
+  // 挤进 92px 的芯片里只会变成 "unitermi…"——先剥掉，剩下的才是用户要的信息。
+  const flat = reason.replace(/^uniterminal\s*[:：]\s*/i, "").replace(/\s+/g, " ").trim();
   if (flat === "") return "测试失败";
   const colon = flat.indexOf("：");
   const head = colon >= 0 ? flat.slice(0, colon) : "";
@@ -1174,6 +1177,10 @@ async function previewImport(): Promise<void> {
   }
 
   const groupIds = new Set(groupRows.map((node) => node.id));
+  /** 收藏区：与所在分组无关的一份汇总，只读同一批 profile（不复制任何状态）。 */
+  const favorites = profiles.filter(
+    (profile) => profile.pinned === true && (!filtering || filter.hostIds.has(profile.id)),
+  );
   // 收藏置顶：同一分组内收藏的排前面，其余保持宿主给的顺序（每个分组各算一次）
   const rootProfiles = pinnedFirst(profiles.filter((profile) => groupIdOf(profile) === null));
   // 指向已不存在分组的主机：不隐藏也不猜它该去哪，直接摆回根层
@@ -1320,14 +1327,16 @@ async function previewImport(): Promise<void> {
           className="uniterminal-favorite"
           aria-pressed={profile.pinned === true}
           aria-label={"收藏：" + profile.name}
+          // 收藏后只染色，不加底色：再加一个色块，一行里就有三个方块了
+          style={{ color: profile.pinned === true ? COLOR_FAVORITE : "inherit" }}
           title={
             profile.pinned === true
-              ? "已收藏：这台主机在分组里排在前面（点一下取消）"
-              : "收藏：收藏的主机在所在分组里排在前面"
+              ? "已收藏：列表顶部的「收藏」里也有一份（点一下取消）"
+              : "收藏：收藏的主机会在列表顶部单独列一份，本分组里也排在前面"
           }
           onClick={() => void togglePinned(profile)}
         >
-          {profile.pinned === true ? "★" : "☆"}
+          <StarIcon filled={profile.pinned === true} />
         </button>
         {chipButton(profile)}
         {/* 行内只留"连接"和"测试"：编辑/移入分组/删除收进右键菜单 */}
@@ -1691,6 +1700,20 @@ async function previewImport(): Promise<void> {
         <p className="uniterminal-hint">还没有主机：点上面的「从 ~/.ssh/config 导入」「添加主机」或「新建分组」。</p>
       )}
       <div className="uniterminal-col uniterminal-fill" style={{ gap: 2, overflowY: "auto" }}>
+        {/* 收藏区：不是真实分组（不可折叠、没有菜单、没有颜色），只是把收藏的主机汇总一份。
+            同一台主机会在这里和它自己的分组里各出现一次——两份都在是刻意的：
+            分组要完整，收藏要随点随到。
+            放在独立容器里，行 key 就只在这个容器内要求唯一，不会和分组里的那份撞。 */}
+        {favorites.length > 0 && (
+          <div className="uniterminal-col" style={{ gap: 2 }}>
+            <div className="uniterminal-favorites-head">
+              <StarIcon filled={true} />
+              <span>收藏</span>
+              <span className="uniterminal-small">· {favorites.length} 台</span>
+            </div>
+            {favorites.map((profile) => row(profile, 0))}
+          </div>
+        )}
         {rootProfiles.filter((profile) => !filtering || filter.hostIds.has(profile.id)).map((profile) => row(profile, 0))}
         {groupRows.map((node) => {
           // 成员 = 直接挂着这一组 id 的主机（子分组是另一行，不在这里重复）

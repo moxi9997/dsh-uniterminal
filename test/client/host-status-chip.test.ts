@@ -120,6 +120,12 @@ describe("两道闸门的数字是设计值（字面量，不随常量漂移）"
 describe("失败原因只留一句短的（shortReason）", () => {
   it("剥掉后端带的那次动作前缀：芯片上只留原因，动作词由 ✗ 承担", () => {
     expect(shortReason("连接失败：密码不正确")).toBe("密码不正确");
+    // 后端的错误前缀是给我们自己看的：挤进 92px 的芯片里只会变成 "unitermi…"
+    // （前缀本身 11 字，剥掉之后剩下的才装得下；不剥就被 8 字上限切成半截）
+    expect(shortReason("uniterminal: 超时")).toBe("超时");
+    expect(shortReason("uniterminal：认证失败")).toBe("认证失败");
+    // 只剥开头那一处：正文里出现的同名词不受影响（这里正好 8 字，不被截断）
+    expect(shortReason("连接失败：unitermi")).toBe("unitermi");
   });
 
   it("超过 8 个字截断并加省略号（固定宽度放不下两段话）", () => {

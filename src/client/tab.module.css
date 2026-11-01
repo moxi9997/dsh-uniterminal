@@ -1118,3 +1118,18 @@
   white-space: nowrap;
 }
 
+/* 收藏区标题：与分组行同高同缩进，但不可折叠、没有菜单、没有颜色圆点——
+   它不是真实分组，只是"收藏"这一个视图的题头，别让它看起来可以点。 */
+.uniterminal-favorites-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px;
+  font-size: var(--ut-font-sm);
+  opacity: 0.85;
+}
+
+/* 星标图标居中：按钮是 20px 的方块，图标按块级贴左上会偏，交给 margin auto。 */
+.uniterminal-pane button.uniterminal-favorite svg {
+  margin: 0 auto;
+}
