@@ -16,13 +16,13 @@
     "remote-terminal",
     "credential-store"
   ],
-  "homepage": "https://github.com/WinKing-R/dsh-uniterminal#readme",
+  "homepage": "https://github.com/moxi9997/dsh-uniterminal#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/WinKing-R/dsh-uniterminal.git"
+    "url": "git+https://github.com/moxi9997/dsh-uniterminal.git"
   },
   "bugs": {
-    "url": "https://github.com/WinKing-R/dsh-uniterminal/issues"
+    "url": "https://github.com/moxi9997/dsh-uniterminal/issues"
   },
   "license": "MIT",
   "type": "module",

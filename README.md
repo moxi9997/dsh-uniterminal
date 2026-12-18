@@ -13,7 +13,28 @@
 
 ## 安装
 
-从本地目录安装本包后重启 DSH。它与原 UniTerminal 的会话/tool 名重叠；不要同时启用两个。
+在 DSH 左侧打开 **插件 / Plugins** → **添加插件 / Add plugin**，填入仓库地址：
+
+```
+https://github.com/moxi9997/dsh-uniterminal
+```
+
+安装后启用（如果 DSH 提示需要重启，重启一次）。仓库里已经提交了构建好的 `lib/`，不需要先 clone、装依赖或自己构建。
+
+本包与原 UniTerminal 的会话/tool 名重叠；不要同时启用两个。
+
+### 本地开发安装
+
+改完源码后运行 `pnpm run build`，再在 **添加插件** 里选择本目录，或直接用 GitHub 地址重新安装。发布到 npm 时 `prepublishOnly` 会依次跑 typecheck、测试和构建。
+
+### 从源码构建
+
+```bash
+git clone https://github.com/moxi9997/dsh-uniterminal.git
+cd dsh-uniterminal
+pnpm install
+pnpm run build
+```
 
 ## 限制
 
