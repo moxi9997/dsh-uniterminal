@@ -21,6 +21,8 @@ https://github.com/moxi9997/dsh-uniterminal
 
 安装后启用（如果 DSH 提示需要重启，重启一次）。仓库里已经提交了构建好的 `lib/`，不需要先 clone、装依赖或自己构建。
 
+如果安装界面提示 `ssh2` / `cpu-features` 的构建脚本被阻止，允许这两个依赖的构建脚本后重试即可（它们是 SSH 连接的原生依赖）。
+
 本包与原 UniTerminal 的会话/tool 名重叠；不要同时启用两个。
 
 ### 本地开发安装
