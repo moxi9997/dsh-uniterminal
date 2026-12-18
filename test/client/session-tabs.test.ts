@@ -8,6 +8,7 @@ import {
   sanitizeProfileSnapshot,
   SESSION_TAB_PREFIX,
   sessionIdTabId,
+  TAB_TYPE,
 } from "../../src/client/right-pane.js";
 
 /**
@@ -17,7 +18,7 @@ import {
  */
 describe("session tab id (M9-2)", () => {
   it("prefixes a session id with uniterminal:", () => {
-    expect(sessionIdTabId("s-1")).toBe("uniterminal:s-1");
+    expect(sessionIdTabId("s-1")).toBe(`${TAB_TYPE}:s-1`);
   });
 
   it("round-trips the session id", () => {
@@ -30,7 +31,7 @@ describe("session tab id (M9-2)", () => {
   });
 
   it("reports undefined for the launcher tab id", () => {
-    expect(parseSessionIdFromTabId("uniterminal")).toBeUndefined();
+    expect(parseSessionIdFromTabId(TAB_TYPE)).toBeUndefined();
   });
 
   it("is case sensitive: a differently cased prefix is not a session", () => {
@@ -48,13 +49,13 @@ describe("session tab id (M9-2)", () => {
   });
 
   it("reports undefined when only the prefix is present", () => {
-    expect(parseSessionIdFromTabId("uniterminal:")).toBeUndefined();
+    expect(parseSessionIdFromTabId(`${TAB_TYPE}:`)).toBeUndefined();
   });
 
   it("keeps colons inside the session id intact", () => {
-    expect(parseSessionIdFromTabId("uniterminal:a:b")).toBe("a:b");
+    expect(parseSessionIdFromTabId(`${TAB_TYPE}:a:b`)).toBe("a:b");
     expect(parseSessionIdFromTabId(sessionIdTabId("a:b"))).toBe("a:b");
-    expect(parseSessionIdFromTabId("uniterminal::")).toBe(":");
+    expect(parseSessionIdFromTabId(`${TAB_TYPE}::`)).toBe(":");
   });
 
   it("ignores ids that carry another prefix", () => {
@@ -70,7 +71,7 @@ describe("session tab id (M9-2)", () => {
   });
 
   it("exposes the prefix the component matches on", () => {
-    expect(SESSION_TAB_PREFIX).toBe("uniterminal:");
+    expect(SESSION_TAB_PREFIX).toBe(`${TAB_TYPE}:`);
   });
 });
 

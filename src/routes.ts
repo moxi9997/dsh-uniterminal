@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { Writable } from "node:stream";
 import type { TransportRegistry } from "./engine/registry.js";
-import type { SessionManager } from "./engine/session-manager.js";
+import type { SessionInfo, SessionManager } from "./engine/session-manager.js";
 import {
   isSftpOp,
   requireAbsolutePath,
@@ -96,7 +96,20 @@ export interface RouteDeps {
    * 与 sftpUploadTimeoutMs 同理：只为让测试注入极短超时，线上无需设置。
    */
   inspectTimeoutMs?: number;
+  /** 把“按已保存档案主动连接”的内部实现交给 agent-tools（复用同一套认证解析）。 */
+  onConnectReady?: (connect: (profileId: string) => Promise<AgentConnectOutcome>) => void;
 }
+
+export type AgentConnectOutcome =
+  | {
+      ok: true;
+      userSessionId: string;
+      agentSessionId: string;
+      host: string | null;
+      user: string | null;
+      port: number | null;
+    }
+  | { ok: false; error: string; code?: string; host?: string; port?: number; fingerprint?: string };
 
 const LOOPBACK_ADDRESSES = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
 const PROTOCOLS = new Set<ProtocolKind>(["ssh", "local", "telnet", "serial"]);
@@ -196,6 +209,8 @@ export const UNITERMINAL_ROUTES = {
   // 在此之前只有"会话成功建立"才写（rememberPassword），于是"已保存配置"是句谎话——
   // 用户回头测试主机，收到的是 password required（用户实报）。
   profilesRemember: "/api/uniterminal/profiles/remember-password",
+  // 用户点密码框「显示」时按需读取已记住的口令。响应会带回口令，只在用户明确点击时调用。
+  profilesReveal: "/api/uniterminal/profiles/reveal-password",
   // 文件夹三个端点都用 exact 路由：/folders/delete 与 /folders/rename 都是独立路径，
   // 绝不靠前缀匹配（尾斜杠事故的教训）
   folders: "/api/uniterminal/folders",
@@ -1707,6 +1722,42 @@ const rememberProfilePassword = async (req: IncomingMessage, res: ServerResponse
   sendJson(res, 200, { ok: true });
 };
 
+/**
+ * 用户点密码框「显示」时，把已记住的口令读回连接表单。
+ *
+ * 只有用户明确点击「显示」才会触发；平时界面只看得到「已记住」这个标记。
+ * 日志只记 profile id，绝不记响应内容。
+ */
+const revealProfilePassword = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+  if (!(await guard(res, "security"))) return;
+  if (req.method !== "POST") {
+    sendJson(res, 405, { error: "method not allowed" });
+    return;
+  }
+  let profileId: string;
+  try {
+    profileId = requireText(requireRecord(await readJson(req), "body").profileId, "profileId");
+  } catch (error) {
+    diag("profile.reveal-bad-request", { error: messageOf(error).slice(0, 160) });
+    sendJson(res, 400, { error: messageOf(error) });
+    return;
+  }
+  let password: string | undefined;
+  try {
+    password = await security?.get(CREDENTIAL_PREFIX + profileId);
+  } catch (error) {
+    sendSecurityFailure(res, error);
+    return;
+  }
+  if (password === undefined || password === "") {
+    diag("profile.password-reveal", { id: profileId, found: false });
+    sendJson(res, 404, { error: "uniterminal: no saved password for this profile" });
+    return;
+  }
+  diag("profile.password-revealed", { id: profileId });
+  sendJson(res, 200, { ok: true, password });
+};
+
 const deleteProfileKey = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     if (!(await guard(res, "security"))) return;
     if (req.method !== "POST") {
@@ -2332,6 +2383,120 @@ const deleteProfileKey = async (req: IncomingMessage, res: ServerResponse): Prom
     sendJson(res, 200, parsed.sample);
   };
 
+  /**
+   * Agent 主动连接：按已保存档案（profileId）创建 user + agent 两个会话。
+   * 与 /api/uniterminal/sessions 共用 resolveAuth / rememberPassword / 错误分类；
+   * 不接收口令或私钥参数，凭据只从本机凭据库和已保存档案读取。
+   */
+  const connectSavedProfileForAgent = async (profileId: string): Promise<AgentConnectOutcome> => {
+    if (profiles === undefined) {
+      return { ok: false, error: "uniterminal: profile store is unavailable" };
+    }
+    try {
+      await deps?.ready;
+    } catch {
+      return { ok: false, error: "uniterminal: profile store is not ready" };
+    }
+    const stored = profiles.get(profileId.trim());
+    if (stored === undefined) {
+      return { ok: false, error: "uniterminal: unknown saved profile '" + profileId + "'", code: "profile-not-found" };
+    }
+    let profile: RequestedProfile;
+    try {
+      profile = parseProfile({ profile: stored });
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error), code: "invalid-profile" };
+    }
+    const auth = await resolveAuth(profile);
+    if (!auth.ok) {
+      diag("agent.connect-auth-failed", { id: stored.id, error: auth.error.slice(0, 160) });
+      return { ok: false, error: auth.error, code: "auth" };
+    }
+    const resolved: ResolvedProfile = {
+      id: profile.id,
+      kind: profile.kind,
+      host: profile.host,
+      port: profile.port,
+      user: profile.user,
+      shell: profile.shell,
+      cwd: profile.cwd,
+      keepaliveMs: profile.keepaliveMs,
+      connectTimeoutMs: profile.connectTimeoutMs,
+      credentialRef: profile.credentialRef,
+      proxyChain: profile.proxyChain ?? stored.proxyJump,
+    };
+    if (auth.password !== undefined) resolved.password = auth.password;
+    if (auth.privateKey !== undefined) resolved.privateKey = auth.privateKey;
+    if (auth.passphrase !== undefined) resolved.passphrase = auth.passphrase;
+
+    const failed = (error: unknown): AgentConnectOutcome => {
+      const scrubAll = (text: string): string => scrub(scrub(text, auth.privateKey ?? ""), auth.passphrase ?? "");
+      const classification = classifyTransportError(error);
+      const combined = describeAuthFailure(scrubAll(String(error)), auth, {
+        code: classification.code,
+        message: scrubAll(classification.message),
+      });
+      diag("agent.connect-failed", {
+        id: stored.id,
+        host: stored.host ?? null,
+        port: stored.port ?? null,
+        code: classification.code,
+        error: combined.slice(0, 160),
+      });
+      const details = classification.code === "hostkey" ? hostKeyDetails(error) : undefined;
+      return {
+        ok: false,
+        error: combined,
+        code: classification.code,
+        ...(details === undefined ? {} : details),
+      };
+    };
+
+    let user: SessionInfo;
+    try {
+      user = await manager.open(resolved, "user");
+    } catch (error) {
+      return failed(error);
+    }
+    let agent: SessionInfo;
+    try {
+      agent = await manager.open(resolved, "agent");
+    } catch (error) {
+      try {
+        await manager.close(user.id);
+      } catch {
+        // 清理已建的 user 会话失败：把原始错误交给调用方，不掩盖根因
+      }
+      return failed(error);
+    }
+    if (auth.password !== undefined) await rememberPassword(profile, auth.password);
+    diag("session.created", {
+      sessionId: user.id,
+      kind: profile.kind,
+      host: profile.host,
+      port: profile.port,
+      channel: "user",
+      source: "agent-connect",
+    });
+    diag("session.created", {
+      sessionId: agent.id,
+      kind: profile.kind,
+      host: profile.host,
+      port: profile.port,
+      channel: "agent",
+      source: "agent-connect",
+    });
+    return {
+      ok: true,
+      userSessionId: user.id,
+      agentSessionId: agent.id,
+      host: profile.host ?? null,
+      user: profile.user ?? null,
+      port: profile.port ?? null,
+    };
+  };
+  deps?.onConnectReady?.(connectSavedProfileForAgent);
+
   return [
     {
       kind: "exact",
@@ -2373,8 +2538,15 @@ const deleteProfileKey = async (req: IncomingMessage, res: ServerResponse): Prom
           return;
         }
         let profile: RequestedProfile;
+        let channel: "user" | "agent" | undefined;
         try {
-          profile = parseProfile(await readJson(req));
+          const body = await readJson(req);
+          profile = parseProfile(body);
+          const rawChannel =
+            typeof body === "object" && body !== null && !Array.isArray(body)
+              ? (body as Record<string, unknown>)["channel"]
+              : undefined;
+          channel = rawChannel === "user" || rawChannel === "agent" ? rawChannel : undefined;
         } catch (error) {
           diag("session.bad-request", { error: String(error).slice(0, 160) });
           // 协议留位这一条要给干净文案：别把 "TypeError: " 前缀甩给界面。
@@ -2408,11 +2580,11 @@ const deleteProfileKey = async (req: IncomingMessage, res: ServerResponse): Prom
         if (auth.privateKey !== undefined) resolved.privateKey = auth.privateKey;
         if (auth.passphrase !== undefined) resolved.passphrase = auth.passphrase;
         try {
-          const session = await manager.open(resolved);
+          const session = await manager.open(resolved, channel);
           // 会话真的开了才落库：连接失败不该把错口令记下来
           if (auth.password !== undefined) await rememberPassword(profile, auth.password);
           const localPort = req.socket.localPort;
-          diag("session.created", { sessionId: session.id, kind: session.kind, host: profile.host, port: profile.port, localPort, requestHost: req.headers?.host ?? null });
+          diag("session.created", { sessionId: session.id, kind: session.kind, host: profile.host, port: profile.port, localPort, channel: channel ?? null, requestHost: req.headers?.host ?? null });
           // 页面 origin 可能是 app://（Electron），location.host 不是可连的 WS 主机；
           // 因此由宿主给出确切的回环地址，浏览器照用即可。
           sendJson(res, 201, { session, ws: wsEndpoint(req, session.id) });
@@ -2559,6 +2731,19 @@ const deleteProfileKey = async (req: IncomingMessage, res: ServerResponse): Prom
           await rememberProfilePassword(req, res);
         } catch (error) {
           diag("profile.remember-failed", { error: messageOf(error).slice(0, 160) });
+          sendJson(res, 500, { error: "uniterminal: " + messageOf(error) });
+        }
+      },
+    },
+    {
+      kind: "exact",
+      path: UNITERMINAL_ROUTES.profilesReveal,
+      handler: async (req, res) => {
+        if (!allowLoopback(req, res)) return;
+        try {
+          await revealProfilePassword(req, res);
+        } catch (error) {
+          diag("profile.reveal-failed", { error: messageOf(error).slice(0, 160) });
           sendJson(res, 500, { error: "uniterminal: " + messageOf(error) });
         }
       },

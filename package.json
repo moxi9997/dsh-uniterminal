@@ -1,7 +1,7 @@
 {
-  "name": "@winking-r/dsh-uniterminal",
-  "version": "0.2.19",
-  "description": "在 DSH 右侧栏里提供 SSH 终端、SFTP 文件管理与端口转发的插件；密码交给操作系统密码箱保管，插件自身不实现加密。",
+  "name": "dsh-ssh-dual-terminal",
+  "version": "0.3.0",
+  "description": "在 DSH 右侧栏里提供 SSH 双通道终端：用户通道与 Agent 通道并列、互不抢输入；沿用 UniTerminal 的主机、SFTP 与隧道能力。",
   "keywords": [
     "dsh",
     "dsh-plugin",
@@ -30,14 +30,18 @@
   "exports": {
     ".": "./lib/index.js",
     "./client": "./lib/client.js",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
   },
   "files": [
     "lib",
     "cordis.patch.yml",
     "README.md",
     "CHANGELOG.md",
-    "docs/SECURITY.md"
+    "docs/SECURITY.md",
+    "locale",
+    "icon.svg"
   ],
   "publishConfig": {
     "access": "public"

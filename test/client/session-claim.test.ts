@@ -10,7 +10,7 @@ import {
   SESSION_CLAIM_GRACE_MS,
   type ClaimGuardDeps,
 } from "../../src/client/tab-state.js";
-import type { OpenTabSeed } from "../../src/client/right-pane.js";
+import { TAB_TYPE, type OpenTabSeed } from "../../src/client/right-pane.js";
 
 /**
  * 泄漏保险（M9-2）：连接成功 → 开标签 → 新标签必须认领。
@@ -76,8 +76,8 @@ describe("session tab leak guard (M9-2)", () => {
     const h = harness();
     expect(openClaimedSessionTab(request, h.deps)).toBe(true);
     expect(h.opened).toHaveLength(1);
-    expect(h.opened[0]?.id).toBe("uniterminal:s-1");
-    expect(h.opened[0]?.type).toBe("uniterminal");
+    expect(h.opened[0]?.id).toBe(`${TAB_TYPE}:s-1`);
+    expect(h.opened[0]?.type).toBe(TAB_TYPE);
     expect(h.opened[0]?.title).toBe("root@10.0.0.9:22");
     expect(h.opened[0]?.meta).toEqual({ profile: { host: "10.0.0.9", port: 22, user: "root" } });
   });

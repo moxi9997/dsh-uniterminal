@@ -39,9 +39,9 @@ describe("confirm dialog placement", () => {
     const list = await readFile(new URL("../../src/client/HostListView.tsx", import.meta.url), "utf8");
     const tab = await readFile(new URL("../../src/client/UniterminalTab.tsx", import.meta.url), "utf8");
 
-    // 主机删除 / 分组删除 / 导入确认 + 断开连接 / 保存确认
+    // 主机删除 / 分组删除 / 导入确认 + 断开连接 / 保存确认 / 已保存连接删除
     expect((list.match(/<ConfirmDialog/g) ?? []).length).toBe(3);
-    expect((tab.match(/<ConfirmDialog/g) ?? []).length).toBe(2);
+    expect((tab.match(/<ConfirmDialog/g) ?? []).length).toBe(3);
   });
   it("reports when the dialog is not anchored to the panel (M54)", async () => {
     const dialog = await readFile(new URL("../../src/client/confirm-dialog.tsx", import.meta.url), "utf8");

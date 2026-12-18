@@ -457,4 +457,19 @@ describe("SessionManager session metadata (M4-1)", () => {
     expect(keys).not.toContain("privateKey");
     expect(keys).not.toContain("passphrase");
   });
+
+  it("carries the dual-channel role in session info and the session list", async () => {
+    const registry = new TransportRegistry();
+    registry.register(stubAdapter().adapter);
+    const manager = new SessionManager(registry);
+
+    const user = await manager.open({ id: "p1", kind: "ssh", host: "192.0.2.10" }, "user");
+    const agent = await manager.open({ id: "p1", kind: "ssh", host: "192.0.2.10" }, "agent");
+    const legacy = await manager.open({ id: "p1", kind: "ssh", host: "192.0.2.10" });
+
+    expect(user.channel).toBe("user");
+    expect(agent.channel).toBe("agent");
+    expect(legacy.channel).toBeUndefined();
+    expect(manager.list().map((session) => session.channel)).toEqual(["user", "agent", undefined]);
+  });
 });

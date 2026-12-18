@@ -372,6 +372,15 @@ export interface SessionEntry {
   id: string;
   wsUrl?: string;
   title: string;
+  /**
+   * 双通道：同一条连接上额外开给 Agent 的独立 PTY。
+   * 缺省 = 旧版单通道会话，沿用原来的界面与行为。
+   */
+  agent?: {
+    id: string;
+    wsUrl?: string;
+    ended?: boolean;
+  };
   /** 不含凭据的档案快照：「复制会话」靠它重连，口令永远由宿主凭据库提供。 */
   profile?: ProfileSnapshot;
   /** 宿主上已经没有这条会话：条目保留在会话栏上（用户要能手动关掉），但不再挂终端。 */
@@ -465,11 +474,42 @@ export function markSessionEnded(set: SessionSet, id: string): SessionSet {
 export function adoptHostSessions(set: SessionSet, alive: ReadonlyMap<string, string>): SessionSet {
   let next = set;
   for (const entry of set.entries) {
-    if (entry.ended === true || entry.wsUrl !== undefined) continue;
-    const wsUrl = alive.get(entry.id);
-    next = wsUrl === undefined ? markSessionEnded(next, entry.id) : attachSessionUrl(next, entry.id, wsUrl);
+    if (entry.ended !== true && entry.wsUrl === undefined) {
+      const wsUrl = alive.get(entry.id);
+      next = wsUrl === undefined ? markSessionEnded(next, entry.id) : attachSessionUrl(next, entry.id, wsUrl);
+    }
+    const agent = entry.agent;
+    if (agent !== undefined && agent.ended !== true && agent.wsUrl === undefined) {
+      const agentUrl = alive.get(agent.id);
+      next = agentUrl === undefined ? markAgentEnded(next, entry.id) : attachAgentUrl(next, entry.id, agentUrl);
+    }
   }
   return next;
+}
+
+/** 给一条双通道会话的 Agent 通道补上回环地址。未知会话或没有 Agent 通道就原样返回。 */
+export function attachAgentUrl(set: SessionSet, id: string, wsUrl: string): SessionSet {
+  const index = set.entries.findIndex((item) => item.id === id);
+  if (index === -1) return set;
+  const found = set.entries[index];
+  if (found === undefined || found.agent === undefined) return set;
+  if (found.agent.wsUrl === wsUrl && found.agent.ended !== true) return set;
+  const entries = [...set.entries];
+  const agent = { ...found.agent, wsUrl };
+  delete agent.ended;
+  entries[index] = { ...found, agent };
+  return { entries, activeId: set.activeId };
+}
+
+/** 宿主上已没有这条 Agent 通道：保留配对的用户会话，但标记 Agent 通道已结束。 */
+export function markAgentEnded(set: SessionSet, id: string): SessionSet {
+  const index = set.entries.findIndex((item) => item.id === id);
+  if (index === -1) return set;
+  const found = set.entries[index];
+  if (found === undefined || found.agent === undefined || found.agent.ended === true) return set;
+  const entries = [...set.entries];
+  entries[index] = { ...found, agent: { ...found.agent, ended: true } };
+  return { entries, activeId: set.activeId };
 }
 
 /** 给一条会话补上回环地址，并撤掉 ended（宿主确实还活着）。未知 id 或地址没变都原样返回。 */
@@ -500,6 +540,12 @@ export function serializeSessionSet(set: SessionSet): string {
     };
     if (typeof entry.wsUrl === "string" && entry.wsUrl !== "") record["wsUrl"] = entry.wsUrl;
     if (entry.ended === true) record["ended"] = true;
+    if (entry.agent !== undefined) {
+      const agent: Record<string, unknown> = { id: entry.agent.id };
+      if (typeof entry.agent.wsUrl === "string" && entry.agent.wsUrl !== "") record["agentWsUrl"] = entry.agent.wsUrl;
+      if (entry.agent.ended === true) record["agentEnded"] = true;
+      record["agent"] = agent;
+    }
     const profile = sanitizeProfileSnapshot(entry.profile);
     if (profile !== undefined) record["profile"] = profile;
     entries.push(record);
@@ -541,6 +587,16 @@ export function parseSessionSet(raw: string | null | undefined): SessionSet | un
     const wsUrl = shape["wsUrl"];
     if (typeof wsUrl === "string" && wsUrl !== "") entry.wsUrl = wsUrl;
     if (shape["ended"] === true) entry.ended = true;
+    const agent = shape["agent"];
+    if (typeof agent === "object" && agent !== null && !Array.isArray(agent)) {
+      const agentId = (agent as Record<string, unknown>)["id"];
+      if (typeof agentId === "string" && agentId !== "") {
+        entry.agent = { id: agentId };
+        const agentWsUrl = shape["agentWsUrl"];
+        if (typeof agentWsUrl === "string" && agentWsUrl !== "") entry.agent.wsUrl = agentWsUrl;
+        if (shape["agentEnded"] === true) entry.agent.ended = true;
+      }
+    }
     const profile = sanitizeProfileSnapshot(shape["profile"]);
     if (profile !== undefined) entry.profile = profile;
     seen.add(id);
@@ -622,4 +678,3 @@ export function clearPersistedSessionSet(tabId: string): void {
     // 后端拒绝删除：界面已经清了，存档留着也不影响本页
   }
 }
-

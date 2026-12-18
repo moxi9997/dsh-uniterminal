@@ -7,6 +7,7 @@
  */
 import { randomBytes } from "node:crypto";
 import type { SessionInfo } from "./engine/session-manager.js";
+import type { AgentConnectOutcome } from "./routes.js";
 import { ExecChannelError } from "./engine/types.js";
 import type { ExecOptions, ExecResult } from "./engine/types.js";
 import { diag } from "./host-diag.js";
@@ -386,6 +387,18 @@ export interface AgentToolsContext extends PluginContextLike {
 export interface AgentToolDeps {
   sessions: () => SessionInfo[];
   exec: ExecRunner;
+  /** 已保存的服务器连接（只含非敏感字段）。 */
+  listSavedProfiles?: () => SavedProfileOption[];
+  /** 用已保存档案建立 user + agent 双通道，由 routes 的同一套认证解析实现。 */
+  connectSavedProfile?: (profileId: string) => Promise<AgentConnectOutcome>;
+}
+
+export interface SavedProfileOption {
+  id: string;
+  name: string;
+  host: string | null;
+  user: string | null;
+  port: number | null;
 }
 
 /** 工具结果就是给模型看的文本：一段 JSON 比任何花哨排版都好读。 */
@@ -410,6 +423,7 @@ interface SessionCandidate {
   host: string | null;
   user: string | null;
   port: number | null;
+  channel: string | null;
   openedAt: string;
   status: string;
 }
@@ -431,6 +445,7 @@ const labelSessions = (sessions: SessionInfo[]): SessionCandidate[] => {
       host: session.host ?? null,
       user: session.user ?? null,
       port: session.port ?? null,
+      channel: session.channel ?? null,
       openedAt: new Date(session.createdAt).toISOString(),
       status: session.status,
     };
@@ -448,6 +463,8 @@ function listSessionsTool(deps: AgentToolDeps): AgentToolDefinition {
     description: [
       "List the sessions this machine's Uniterminal plugin currently holds.",
       "Each entry carries the session id, a human label, host, user, port, status and openedAt;",
+      "dual-channel sessions also carry channel: user is the human's own terminal and agent is your terminal.",
+      "Use only a channel=agent session with uniterminal_exec; channel=user is read-only territory for you.",
       "label is what the user sees in the Uniterminal session bar (duplicates of the same endpoint get '#2', '#3' by opening order).",
       "pass the id to uniterminal_exec to run a command on the server behind it.",
     ].join(" "),
@@ -522,7 +539,17 @@ function execTool(deps: AgentToolDeps): AgentToolDefinition {
           : undefined;
       const sessions = deps.sessions();
       const requested = typeof input.sessionId === "string" && input.sessionId.trim() !== "" ? input.sessionId : undefined;
-      const target = requested ?? (sessions.length === 1 ? sessions[0]?.id : undefined);
+      // Dual-channel sessions create two PTYs per connection: user + agent.
+      // When the caller did not name a session, prefer the (unique) agent channel;
+      // old single-channel sessions keep working unchanged.
+      const agentChannels = sessions.filter((session) => session.channel === "agent");
+      const target =
+        requested ??
+        (agentChannels.length === 1
+          ? agentChannels[0]?.id
+          : sessions.length === 1
+            ? sessions[0]?.id
+            : undefined);
       if (target === undefined) {
         if (sessions.length === 0) {
           return {
@@ -537,6 +564,17 @@ function execTool(deps: AgentToolDeps): AgentToolDefinition {
           code: "session-required",
           message:
             "several sessions are open: do NOT guess. Show the user the sessions below (label + openedAt) and ask which window to use, then retry with that sessionId.",
+          sessions: candidatesOf(sessions),
+        };
+      }
+      const targetSession = sessions.find((session) => session.id === target);
+      if (targetSession?.channel === "user") {
+        return {
+          ok: false,
+          code: "user-channel",
+          message:
+            "that is the user's own terminal (channel=user), not your Agent channel. Pick the session whose channel=agent from uniterminal_list_sessions and retry with that sessionId.",
+          sessionId: target,
           sessions: candidatesOf(sessions),
         };
       }
@@ -567,8 +605,72 @@ function execTool(deps: AgentToolDeps): AgentToolDefinition {
   };
 }
 
+function connectTool(deps: AgentToolDeps): AgentToolDefinition {
+  return {
+    name: "uniterminal_connect",
+    description: [
+      "Connect to a saved server connection from the Uniterminal plugin.",
+      "Call with no arguments first to see the savedProfiles list (profileId, name, host, user, port); never guess a profileId.",
+      "Then call again with profileId to open a new user + agent dual-channel session pair using the profile's saved credentials from the local credential store.",
+      "Passwords and private-key material are never accepted as arguments: the profile must already have usable saved credentials.",
+      "On success use the returned agentSessionId with uniterminal_exec; the other session is the human's channel=user window.",
+      "This always creates a NEW session pair; if a suitable agent session is already open, reuse it with uniterminal_exec instead.",
+      "An unknown host key is never auto-trusted: code=hostkey means the user must trust it once by connecting in the Uniterminal panel first.",
+    ].join(" "),
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        profileId: {
+          type: "string",
+          description:
+            "Saved profile id from the savedProfiles list (call uniterminal_connect with no arguments first). Required to actually connect.",
+        },
+      },
+    },
+    output: textOutput,
+    timeoutMs: 90000,
+    async execute(args) {
+      const input = asRecord(args);
+      const profileId = typeof input.profileId === "string" ? input.profileId.trim() : "";
+      const savedProfiles = deps.listSavedProfiles?.() ?? [];
+      if (profileId === "") {
+        return {
+          ok: false,
+          code: "profile-required",
+          message:
+            savedProfiles.length === 0
+              ? "no saved Uniterminal connections exist; add one in the Uniterminal panel first"
+              : "profileId is required. Choose one of the savedProfiles below, then call uniterminal_connect again with that profileId.",
+          savedProfiles,
+        };
+      }
+      if (deps.connectSavedProfile === undefined) {
+        return {
+          ok: false,
+          code: "unavailable",
+          message: "uniterminal_connect is unavailable: the Uniterminal host connect service is not ready",
+          savedProfiles,
+        };
+      }
+      try {
+        const outcome = await deps.connectSavedProfile(profileId);
+        if (!outcome.ok) return { ...outcome, savedProfiles };
+        return outcome;
+      } catch (error) {
+        return {
+          ok: false,
+          code: "connect-failed",
+          message: messageOf(error),
+          savedProfiles,
+        };
+      }
+    },
+  };
+}
+
 export function createAgentTools(deps: AgentToolDeps): AgentToolDefinition[] {
-  return [listSessionsTool(deps), execTool(deps)];
+  return [listSessionsTool(deps), execTool(deps), connectTool(deps)];
 }
 
 /**

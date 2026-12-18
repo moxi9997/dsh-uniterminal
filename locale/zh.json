@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "SSH 双通道终端",
+    "description": "DSH 右侧栏里的 SSH 双通道终端：左为用户通道，右为 Agent 专用通道，两条独立 PTY 互不抢输入；沿用 UniTerminal 的主机、SFTP 与隧道能力。"
+  }
+}

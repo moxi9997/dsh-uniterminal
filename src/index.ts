@@ -8,7 +8,7 @@ import { SessionManager } from "./engine/session-manager.js";
 import { createSshTransport, loadSshClientFactory } from "./engine/ssh-transport.js";
 import { TunnelManager } from "./engine/tunnel.js";
 import { createRoutes } from "./routes.js";
-import type { RouteDeps, WebRouteLike } from "./routes.js";
+import type { AgentConnectOutcome, RouteDeps, WebRouteLike } from "./routes.js";
 import { diag } from "./host-diag.js";
 import { AppearanceStore } from "./store/appearance.js";
 import { KnownHosts } from "./store/known-hosts.js";
@@ -113,6 +113,7 @@ export function apply(ctx: PluginContext, config: Config): void {
   const agentExec = config.agentExec ?? "on";
   const exec = createSessionExec(manager);
   const storeDeps = createStoreDeps(ctx, config);
+  let connectSavedProfileForAgent: ((profileId: string) => Promise<AgentConnectOutcome>) | undefined;
   diag("apply", { hasRegisterUpgrade: typeof ctx.webServer.registerUpgrade === "function", hasRegister: typeof ctx.webServer.register === "function" });
 
   // 在 ready 之后判定：load() 之前 state().mode 恒为 null，会误把已配置的机器再 setup 一次。
@@ -146,6 +147,9 @@ export function apply(ctx: PluginContext, config: Config): void {
       tunnels,
       exec,
       agentExec,
+      onConnectReady: (connect) => {
+        connectSavedProfileForAgent = connect;
+      },
     })) {
       try {
         disposers.push(ctx.webServer.register(route));
@@ -157,7 +161,27 @@ export function apply(ctx: PluginContext, config: Config): void {
     // M5-1：把两个工具交给宿主。注册失败只记诊断——绝不让插件加载失败。
     try {
       if (agentExec === "off") diag("agent-tools.disabled", {});
-      else registerAgentTools(ctx, { sessions: () => manager.list(), exec });
+      else
+        registerAgentTools(ctx, {
+          sessions: () => manager.list(),
+          exec,
+          listSavedProfiles: () =>
+            (storeDeps?.profiles?.list() ?? []).map((profile) => ({
+              id: profile.id,
+              name: profile.name,
+              host: profile.host ?? null,
+              user: profile.user ?? null,
+              port: profile.port ?? null,
+            })),
+          connectSavedProfile: (profileId) =>
+            connectSavedProfileForAgent === undefined
+              ? Promise.resolve({
+                  ok: false,
+                  error: "uniterminal: profile connect service is unavailable",
+                  code: "unavailable",
+                })
+              : connectSavedProfileForAgent(profileId),
+        });
     } catch (error) {
       diag("agent-tools.failed", { error: String(error).slice(0, 160) });
     }

@@ -1,7 +1,7 @@
 import xtermCss from "@xterm/xterm/css/xterm.css";
 import tabCss from "./tab.module.css";
 
-const PLUGIN_ID = "@winking-r/dsh-uniterminal";
+const PLUGIN_ID = "dsh-ssh-dual-terminal";
 
 let injected = false;
 

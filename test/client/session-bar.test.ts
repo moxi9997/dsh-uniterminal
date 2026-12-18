@@ -108,15 +108,34 @@ describe("no more sidebar tab juggling (M9-4)", () => {
   });
 });
 
-describe("session bar affordances (M9-4)", () => {
-  it("draws a bar with a highlighted active session, a close button and a new-session entry", async () => {
+describe("deduplicated connection sidebar", () => {
+  it("shows each saved connection once, with a top Add button and the per-connection actions", async () => {
     const source = await read("../../src/client/UniterminalTab.tsx");
 
-    expect(source).toContain("aria-pressed={entry.id === activeId}");
-    // 会话栏复用视图切换按钮的样式，不新增 CSS 文件里的类
-    expect(source).toContain('className="uniterminal-viewtab"');
+    expect(source).toContain("savedProfiles.map((profile) => {");
+    expect(source).toContain("uniterminal-connection-headline");
+    expect(source).toContain('aria-label="添加连接"');
     expect(source).toContain("＋");
-    expect(source).toContain("新建会话");
+    expect(source).toContain("＋ 添加");
+    expect(source).toContain("uniterminal-connection-card");
+    expect(source).toContain("openSavedConnection(profile)");
+  });
+
+  it("connects saved profiles without popping the connection form and marks live connections", async () => {
+    const source = await read("../../src/client/UniterminalTab.tsx");
+    const start = source.indexOf("function connectSavedProfile");
+    const end = source.indexOf("function editSavedProfile", start);
+    const direct = source.slice(start, end);
+
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    expect(direct).toContain('setView("list")');
+    expect(direct).toContain("pendingAutoConnect.current = true");
+    expect(direct).not.toContain("setLauncherOpen(true)");
+    expect(source).toContain("uniterminal-connection-connected");
+    expect(source).toContain('"连接中…"');
+    expect(source).toContain('"重试"');
+    expect(source).toContain("连接失败");
   });
 
   it("duplicates the active session through the whitelist snapshot only", async () => {

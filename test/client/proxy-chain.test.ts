@@ -62,8 +62,8 @@ describe("建会话请求带跳板链（P0-9）", () => {
 
     expect(source).toContain("const proxyChain = proxyChainFor(selected);");
     expect(source).toContain("if (proxyChain !== undefined) profile.proxyChain = proxyChain;");
-    // 请求体就是这份 profile：{ profile }（请求改走 api.ts，**请求体形状一个字都没变**）
-    expect(source).toContain('api.post<CreateSessionResponse>("/api/uniterminal/sessions", { profile })');
+    // 请求体除 profile 外多一个双通道标记 channel；profile 里的 proxyChain 原样带上。
+    expect(source).toContain('api.post<CreateSessionResponse>("/api/uniterminal/sessions", { profile, channel: "user" })');
   });
 
   it("宿主侧两条路子的字段名一致（存档 proxyJump / 请求 proxyChain）", async () => {

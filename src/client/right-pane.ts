@@ -1,7 +1,7 @@
 export type RightPaneTarget = "betterSidebar" | "sidebarRightTabs" | "none";
 
 /** 本插件注册的标签类型；会话标签的 id 以它为前缀。 */
-export const TAB_TYPE = "uniterminal";
+export const TAB_TYPE = "ssh-dual-terminal";
 
 /** 会话标签 id 的前缀：标签 id 是会话身份的唯一事实来源（M9-2）。 */
 export const SESSION_TAB_PREFIX = TAB_TYPE + ":";
@@ -179,6 +179,8 @@ export interface RegistrationResult {
   ok: boolean;
   target: RightPaneTarget;
   error?: string;
+  /** 注销这次类型注册的回调；交给 ctx.effect，插件停用时撤销注册。 */
+  dispose?: () => void;
 }
 
 /**
@@ -232,6 +234,55 @@ export function resolveCloseTab(ctx: unknown): ((tabId: string) => void) | undef
   };
 }
 
+/**
+ * 停用插件时，关闭右侧栏里属于本插件的所有标签（当前已采用的会话）。
+ * 官方 sidebarRight 没有公开“列出全部会话”的读接口；这里用控制器的
+ * tabsIn/closeIn 枚举当前会话的标签，再以 active()/close() 兜底。
+ */
+export function closeOwnedSidebarTabs(ctx: Record<string, unknown>): number {
+  const service = safeGet(ctx, "sidebarRight") as
+    | {
+        tabsIn?: (sessionId: string) => readonly { id?: unknown; kind?: unknown }[];
+        closeIn?: (sessionId: string, tabId: string) => void;
+        active?: () => { id?: unknown; kind?: unknown } | undefined;
+        close?: (tabId: string) => void;
+      }
+    | undefined;
+  if (service === undefined) return 0;
+  let sessionId: string | undefined;
+  try {
+    const better = safeGet(ctx, "betterSidebar") as
+      | { getSnapshot?: () => { sessionId?: unknown } }
+      | undefined;
+    const snapshot = better?.getSnapshot?.();
+    if (typeof snapshot?.sessionId === "string") sessionId = snapshot.sessionId;
+  } catch {
+    // 拿不到会话 id 时走 active() 兜底
+  }
+  let closed = 0;
+  try {
+    if (sessionId !== undefined && typeof service.tabsIn === "function" && typeof service.closeIn === "function") {
+      for (const tab of service.tabsIn(sessionId)) {
+        if (tab.kind === TAB_TYPE && typeof tab.id === "string") {
+          service.closeIn(sessionId, tab.id);
+          closed += 1;
+        }
+      }
+      if (closed > 0) return closed;
+    }
+    if (typeof service.active === "function" && typeof service.close === "function") {
+      const active = service.active();
+      if (active?.kind === TAB_TYPE && typeof active.id === "string") {
+        service.close(active.id);
+        closed += 1;
+      }
+    }
+  } catch {
+    // 清理失败不能拖垮停用流程
+  }
+  return closed;
+}
+
 /** 探测宿主暴露的右栏注册表，betterSidebar 优先于官方注册表。 */
 export function detectRightPane(ctx: Record<string, unknown>): RightPaneTarget {
   const better = safeGet(ctx, "betterSidebar") as { registerTab?: unknown } | undefined;
@@ -248,8 +299,8 @@ export function registerTab(ctx: Record<string, unknown>, tab: TabDescriptor): R
   const target = detectRightPane(ctx);
   try {
     if (target === "betterSidebar") {
-      const better = ctx["betterSidebar"] as { registerTab(input: unknown): void };
-      better.registerTab({
+      const better = ctx["betterSidebar"] as { registerTab(input: unknown): unknown };
+      const dispose = better.registerTab({
       id: tab.id,
       title: tab.title,
       component: tab.component,
@@ -257,14 +308,14 @@ export function registerTab(ctx: Record<string, unknown>, tab: TabDescriptor): R
       ...(tab.icon === undefined ? {} : { icon: tab.icon }),
       ...(tab.description === undefined ? {} : { description: tab.description }),
     });
-      return { ok: true, target };
+      return { ok: true, target, ...(typeof dispose === "function" ? { dispose: dispose as () => void } : {}) };
     }
     if (target === "sidebarRightTabs") {
       const official = (safeGet(ctx, "sidebarRightTabs") ?? safeGet(ctx, "sidebarRight")) as {
-        register(input: unknown): void;
+        register(input: unknown): unknown;
       };
-      official.register({ id: tab.id, kind: "terminal", multiple: true, title: tab.title });
-      return { ok: true, target };
+      const dispose = official.register({ id: tab.id, kind: "terminal", multiple: true, title: tab.title });
+      return { ok: true, target, ...(typeof dispose === "function" ? { dispose: dispose as () => void } : {}) };
     }
     return { ok: false, target, error: "no right-pane registry available" };
   } catch (error) {

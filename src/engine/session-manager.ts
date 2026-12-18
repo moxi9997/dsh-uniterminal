@@ -12,6 +12,12 @@ export interface SessionInfo {
   createdAt: number;
   status: "open" | "closed";
   /**
+   * 双通道标记：同一个主机连接会开两条独立 PTY。
+   * user = 用户自己看的通道；agent = Agent 专用通道。
+   * 旧会话没有这个字段，按原来的单通道行为处理。
+   */
+  channel?: "user" | "agent";
+  /**
    * M4-1 接回所需的非敏感元数据：建会话时从 profile 抄一份地址。
    * 只抄 host / user / port——口令、私钥、口令短语一个字节都不许进这里（列表会原样序列化出去）。
    */
@@ -78,7 +84,7 @@ export class SessionManager {
     return () => void this.#closedListeners.delete(cb);
   }
 
-  async open(profile: ResolvedProfile): Promise<SessionInfo> {
+  async open(profile: ResolvedProfile, channel?: "user" | "agent"): Promise<SessionInfo> {
     const adapter = this.#registry.require(profile.kind);
     const handle = await adapter.open(profile, new AbortController().signal);
     const id = "s" + String(++this.#sequence);
@@ -92,6 +98,7 @@ export class SessionManager {
       host: profile.host,
       user: profile.user,
       port: profile.port,
+      ...(channel === undefined ? {} : { channel }),
     };
     const entry: SessionEntry = {
       info,

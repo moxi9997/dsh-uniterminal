@@ -8,11 +8,10 @@ import { describe, expect, it } from "vitest";
  * 同时要求「隧道和外观也作为弹窗」。
  */
 describe("session close confirmation and panel overlays (M33)", () => {
-  it("asks before closing from either entry point", async () => {
+  it("asks before closing from the session toolbar", async () => {
     const source = await readFile(new URL("../../src/client/UniterminalTab.tsx", import.meta.url), "utf8");
 
-    // 两个入口都只设置待确认状态，不再直接调用 closeSessionEntry
-    expect(source).toMatch(/setPendingClose\(\{ id: entry\.id/);
+    // 连接卡去重后，关闭入口只剩当前会话工具栏；先问再关
     expect(source).toContain("setPendingClose({ id: activeEntry.id");
     expect(source).toContain('title="断开连接"');
     // 确认按钮与标题是同一个说法

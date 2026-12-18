@@ -35,7 +35,10 @@ const neverRan: ExecRunner = async () => {
 
 const OK_RESULT: ExecResult = { stdout: "", stderr: "", code: 0, truncated: false, timedOut: false };
 
-function session(id: string, extra: { host?: string; user?: string; port?: number; status?: "open" | "closed" } = {}) {
+function session(
+  id: string,
+  extra: { host?: string; user?: string; port?: number; status?: "open" | "closed"; channel?: "user" | "agent" } = {},
+) {
   return {
     id,
     kind: "ssh" as const,
@@ -45,6 +48,7 @@ function session(id: string, extra: { host?: string; user?: string; port?: numbe
     host: extra.host ?? "192.0.2.10",
     user: extra.user ?? "deploy",
     port: extra.port ?? 22,
+    ...(extra.channel === undefined ? {} : { channel: extra.channel }),
   };
 }
 
@@ -153,6 +157,7 @@ describe("uniterminal_list_sessions (M5-1)", () => {
           host: "192.0.2.10",
           user: "deploy",
           port: 2222,
+          channel: null,
           openedAt: "1970-01-01T00:00:00.001Z",
           status: "open",
         },
@@ -165,6 +170,69 @@ describe("uniterminal_list_sessions (M5-1)", () => {
     // 模型看到的就是这段文本：与返回值逐字节一致，不另做包装
     expect(rendered[0]?.text).toBe(JSON.stringify(value));
     expect(rendered[0]?.text).toContain("192.0.2.10");
+  });
+});
+
+describe("uniterminal_connect", () => {
+  const saved = [
+    { id: "59.110.112.56", name: "ECS", host: "59.110.112.56", user: "root", port: 22 },
+  ];
+
+  it("lists saved profiles when called without profileId", async () => {
+    const tools = createAgentTools({
+      sessions: () => [],
+      exec: neverRan,
+      listSavedProfiles: () => saved,
+      connectSavedProfile: async () => {
+        throw new Error("must not connect without a profileId");
+      },
+    });
+    const tool = toolNamed(tools, "uniterminal_connect");
+    expect(tool.parameters).toMatchObject({ type: "object", additionalProperties: false });
+
+    const value = await tool.execute({}, {});
+    expect(value).toMatchObject({ ok: false, code: "profile-required", savedProfiles: saved });
+  });
+
+  it("connects the chosen saved profile and returns its agent session id", async () => {
+    const calls: string[] = [];
+    const outcome = {
+      ok: true as const,
+      userSessionId: "s10",
+      agentSessionId: "s11",
+      host: "59.110.112.56",
+      user: "root",
+      port: 22,
+    };
+    const tools = createAgentTools({
+      sessions: () => [],
+      exec: neverRan,
+      listSavedProfiles: () => saved,
+      connectSavedProfile: async (profileId) => {
+        calls.push(profileId);
+        return outcome;
+      },
+    });
+
+    const value = await toolNamed(tools, "uniterminal_connect").execute({ profileId: "59.110.112.56" }, {});
+    expect(calls).toEqual(["59.110.112.56"]);
+    expect(value).toEqual(outcome);
+  });
+
+  it("returns the failure with the saved profiles so the agent can correct its choice", async () => {
+    const tools = createAgentTools({
+      sessions: () => [],
+      exec: neverRan,
+      listSavedProfiles: () => saved,
+      connectSavedProfile: async () => ({ ok: false, code: "profile-not-found", error: "unknown profile" }),
+    });
+
+    const value = await toolNamed(tools, "uniterminal_connect").execute({ profileId: "missing" }, {});
+    expect(value).toMatchObject({
+      ok: false,
+      code: "profile-not-found",
+      savedProfiles: saved,
+    });
   });
 });
 
@@ -181,6 +249,37 @@ describe("uniterminal_exec (M5-1)", () => {
 
     expect(calls).toEqual([{ sessionId: "s1", command: "uname -a", mode: "exec", timeoutMs: undefined }]);
     expect(value).toMatchObject({ ok: true, sessionId: "s1", mode: "exec", stdout: "Linux host\n", code: 0 });
+  });
+
+  it("auto-selects the agent channel when a user + agent pair is open", async () => {
+    const calls: ExecRequest[] = [];
+    const exec: ExecRunner = async (request) => {
+      calls.push(request);
+      return { mode: request.mode, stdout: "agent-ok\n", stderr: "", code: 0, truncated: false, timedOut: false, ms: 1 };
+    };
+    const tools = createAgentTools({
+      sessions: () => [session("u1", { channel: "user" }), session("a1", { channel: "agent" })],
+      exec,
+    });
+
+    const value = await toolNamed(tools, "uniterminal_exec").execute({ command: "whoami" }, {});
+
+    expect(calls).toEqual([{ sessionId: "a1", command: "whoami", mode: "exec", timeoutMs: undefined }]);
+    expect(value).toMatchObject({ ok: true, sessionId: "a1" });
+  });
+
+  it("refuses to write into the user channel", async () => {
+    const tools = createAgentTools({
+      sessions: () => [session("u1", { channel: "user" }), session("a1", { channel: "agent" })],
+      exec: neverRan,
+    });
+
+    const value = (await toolNamed(tools, "uniterminal_exec").execute(
+      { command: "rm -rf /", sessionId: "u1", mode: "shell" },
+      {},
+    )) as Record<string, unknown>;
+    expect(value.ok).toBe(false);
+    expect(value.code).toBe("user-channel");
   });
 
   it("passes an explicit sessionId, mode and timeout through", async () => {
@@ -217,6 +316,7 @@ describe("uniterminal_exec (M5-1)", () => {
         host: "a.example.com",
         user: "deploy",
         port: 22,
+        channel: null,
         openedAt: "1970-01-01T00:00:00.001Z",
         status: "open",
       },
@@ -226,6 +326,7 @@ describe("uniterminal_exec (M5-1)", () => {
         host: "b.example.com",
         user: "deploy",
         port: 22,
+        channel: null,
         openedAt: "1970-01-01T00:00:00.001Z",
         status: "open",
       },
@@ -409,8 +510,8 @@ describe("registerAgentTools (M5-1)", () => {
       },
     };
 
-    expect(registerAgentTools(ctx, deps)).toBe(2);
-    expect(registered).toEqual(["uniterminal_list_sessions", "uniterminal_exec"]);
+    expect(registerAgentTools(ctx, deps)).toBe(3);
+    expect(registered).toEqual(["uniterminal_list_sessions", "uniterminal_exec", "uniterminal_connect"]);
     expect(events()).toContain("agent-tools.registered");
   });
 
@@ -444,8 +545,8 @@ describe("registerAgentTools (M5-1)", () => {
       },
     });
 
-    expect(registerAgentTools(ctx, deps)).toBe(2);
-    expect(registered).toEqual(["uniterminal_list_sessions", "uniterminal_exec"]);
+    expect(registerAgentTools(ctx, deps)).toBe(3);
+    expect(registered).toEqual(["uniterminal_list_sessions", "uniterminal_exec", "uniterminal_connect"]);
   });
 
   it("does not register anything when the service lookup answers undefined", () => {
@@ -501,7 +602,7 @@ describe("apply wiring (M5-1)", () => {
     const names: string[] = [];
     apply(hostWithTools(names), { bufferBytes: 1024, term: "xterm-256color", connectTimeoutMs: 1000 });
 
-    expect(names).toEqual(["uniterminal_list_sessions", "uniterminal_exec"]);
+    expect(names).toEqual(["uniterminal_list_sessions", "uniterminal_exec", "uniterminal_connect"]);
     expect(events()).toContain("agent-tools.registered");
   });
 

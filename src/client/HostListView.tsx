@@ -58,6 +58,8 @@ export interface HostListViewProps {
   onManualConnect: () => void;
   /** 父组件在回到列表时自增，触发重新拉取。 */
   refreshKey?: number;
+  /** 从左侧「＋ 添加」菜单带来的表单请求；seq 变化时打开对应表单。 */
+  addRequest?: { kind: "host" | "group"; seq: number };
 }
 
 interface ProfilesResponse {
@@ -503,7 +505,7 @@ function isMenuKey(event: { key: string; shiftKey: boolean }): boolean {
 }
 
 /** 主机列表：分组缩进 + 从 ~/.ssh/config 导入 + 添加主机 + 删除；点条目交给父组件进入终端。 */
-export function HostListView({ onSelect, onManualConnect, refreshKey }: HostListViewProps) {
+export function HostListView({ onSelect, onManualConnect, refreshKey, addRequest }: HostListViewProps) {
   const [profiles, setProfiles] = useState<HostProfile[]>([]);
   /** 宿主的**分组表**原样存着：树、路径、颜色全部由它派生。 */
   const [groups, setGroups] = useState<ClientGroup[]>([]);
@@ -566,6 +568,21 @@ export function HostListView({ onSelect, onManualConnect, refreshKey }: HostList
   const groupRows = flattenGroupTree(groupTree);
   /** 搜索关键字：匹配主机名 / 地址 / 分组名，空串表示不过滤。 */
   const [query, setQuery] = useState("");
+  /** 侧栏「＋ 添加」菜单递过来的请求：每个 seq 只处理一次。 */
+  const handledAddRequest = useRef(0);
+  useEffect(() => {
+    if (addRequest === undefined || addRequest.seq === handledAddRequest.current) return;
+    handledAddRequest.current = addRequest.seq;
+    if (addRequest.kind === "host") {
+      setAdding(true);
+      setEditingId(undefined);
+      setDraft(EMPTY_DRAFT);
+      setFormError(undefined);
+    } else {
+      setFolderDraft(folderDraft === undefined ? "" : folderDraft);
+      setFolderError(undefined);
+    }
+  }, [addRequest, folderDraft]);
   /**
    * 分组菜单（B5）：坐标相对面板；groupId 指向被操作的那一组，
    * trigger 是"菜单关闭后焦点该回到哪儿"的元素——鼠标右键是分组行本身，
@@ -1431,31 +1448,6 @@ async function previewImport(): Promise<void> {
   return (
     <div className="uniterminal-pane" ref={paneRef} style={{ position: "relative" }}>
       <div className="uniterminal-toolbar">
-        <button type="button" disabled={busy} onClick={onManualConnect}>
-          手动连接
-        </button>
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => {
-            setAdding(true);
-            setEditingId(undefined);
-            setDraft(EMPTY_DRAFT);
-            setFormError(undefined);
-          }}
-        >
-          添加主机
-        </button>
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => {
-            setFolderDraft(folderDraft === undefined ? "" : undefined);
-            setFolderError(undefined);
-          }}
-        >
-          新建分组
-        </button>
         {/* 测试全部：列表级动作，一批测完再回来看行内芯片。
             跑的时候按钮禁用并把进度写在按钮上——重复点击不重入（另有 bulkRunRef 兜同一帧的连点）。 */}
         <button

@@ -62,7 +62,7 @@ export interface UnknownHostKeyPayload {
 }
 
 interface CreateSessionResponse extends UnknownHostKeyPayload {
-  session?: { id?: string };
+  session?: { id?: string; channel?: "user" | "agent" };
   ws?: { host?: string; port?: number; path?: string };
 }
 
@@ -82,6 +82,7 @@ interface RemoteSessionInfo {
   user?: string;
   port?: number;
   createdAt?: number;
+  channel?: "user" | "agent";
   ws?: { host?: string; port?: number; path?: string };
 }
 
@@ -315,6 +316,28 @@ function sessionWsUrl(session: RemoteSessionInfo): string | undefined {
   if (endpoint?.host === undefined || endpoint.port === undefined || endpoint.path === undefined) return undefined;
   return "ws://" + endpoint.host + ":" + String(endpoint.port) + endpoint.path;
 }
+
+/**
+ * 给一条刚建立的连接补开 Agent 通道：同一个 profile 再开一条 SSH 会话（独立 PTY），
+ * 由宿主标记 channel=agent，Agent 的工具只认这条通道。
+ */
+async function requestAgentChannel(
+  profileRequest: Record<string, unknown>,
+): Promise<{ ok: true; id: string; wsUrl: string } | { ok: false; message: string }> {
+  try {
+    const res = await api.post<CreateSessionResponse>("/api/uniterminal/sessions", {
+      profile: profileRequest,
+      channel: "agent",
+    });
+    if (!res.ok) return { ok: false, message: res.error.message };
+    const id = res.data.session?.id;
+    const wsUrl = sessionWsUrl({ ws: res.data.ws });
+    if (id === undefined || wsUrl === undefined) return { ok: false, message: "服务返回异常，请重试" };
+    return { ok: true, id, wsUrl };
+  } catch (error) {
+    return { ok: false, message: String(error) };
+  }
+}
 /** 会话标签的标题：user@host:port，缺哪段就省哪段。 */
 /**
  * 会话标题：**优先用主机配置里的名字**（用户实报：标签上显示 root@ip:22，而不是他配的 "xxx-AI_Agent"）。
@@ -406,6 +429,46 @@ export function UniterminalTab(props: UniterminalTabProps = {}) {
   const [refreshKey, setRefreshKey] = useState(0);
   const [selected, setSelected] = useState<HostProfile | undefined>(undefined);
   const [selectedRemembered, setSelectedRemembered] = useState(false);
+  /** 左侧「会话连接」里显示的已保存连接；从 /profiles 读取，不含凭据。 */
+  const [savedProfiles, setSavedProfiles] = useState<HostProfile[]>([]);
+  const [profilesKey, setProfilesKey] = useState(0);
+  const [pendingDeleteProfile, setPendingDeleteProfile] = useState<HostProfile | undefined>(undefined);
+  /** 点「连接」后先走 selectHost 把表单状态铺好，下一次渲染的 effect 再调用 connect。 */
+  const pendingAutoConnect = useRef(false);
+  /** 左侧连接卡上正在连接的那一条。 */
+  const [connectingProfileId, setConnectingProfileId] = useState<string | undefined>(undefined);
+  /** 连接失败后留在连接卡上的提示；下一次连接开始即清掉。 */
+  const [connectionFailure, setConnectionFailure] = useState<{ id: string; message: string } | undefined>(undefined);
+  const wasConnecting = useRef(false);
+  /** 左侧「＋ 添加」菜单（详情展开）与请求主机列表表单用的序号。 */
+  const savedAddMenuRef = useRef<HTMLDetailsElement>(null);
+  const [hostListAddRequest, setHostListAddRequest] = useState<{ kind: "host" | "group"; seq: number } | undefined>(
+    undefined,
+  );
+  const addSeqRef = useRef(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await api.get<{ profiles?: HostProfile[] }>("/api/uniterminal/profiles");
+        if (!cancelled && res.ok) {
+          setSavedProfiles(Array.isArray(res.data.profiles) ? res.data.profiles : []);
+        }
+      } catch {
+        // 左侧快捷列表读不到时保持为空；不影响原来的主机列表入口。
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [launcherVisible, refreshKey, profilesKey, sessions.entries.length]);
+
+  useEffect(() => {
+    if (!pendingAutoConnect.current) return;
+    pendingAutoConnect.current = false;
+    void connect();
+  });
   /**
    * 一次性提示走共享模型（notice.ts）：成功是绿、失败是红，6 秒过期规则由那一个来源统一负责。
    * 「终端连接已断开」这类信息会一直挂在标题下，久看成干扰；真正需要长期呈现的是状态本身
@@ -430,6 +493,17 @@ export function UniterminalTab(props: UniterminalTabProps = {}) {
   const [pendingTrust, setPendingTrust] = useState<PendingTrust | undefined>(undefined);
   // M8-1：连接不是一个瞬时的动作，界面必须自始至终说清「正在连」
   const [connecting, setConnecting] = useState(false);
+  /** 连接真正结束（connecting true→false）后，按会话是否有存活条目决定成功或失败。 */
+  useEffect(() => {
+    const finished = wasConnecting.current && !connecting;
+    wasConnecting.current = connecting;
+    if (!finished) return;
+    const id = connectingProfileId;
+    if (id === undefined) return;
+    const live = sessions.entries.some((entry) => entry.profile?.id === id && entry.ended !== true);
+    setConnectionFailure(live ? undefined : { id, message: notice?.kind === "error" ? notice.text : "连接失败，请重试" });
+    setConnectingProfileId(undefined);
+  }, [connecting, connectingProfileId, notice, sessions.entries]);
   // 连接超过 5 秒后显示超时倒计时：主机不在线时用户才知道还要等多久
   const connectCountdown = useConnectCountdown(connecting);
   /** 当前会话的视图（M3-4a/4b）：默认终端；「文件」复用同一会话的 SFTP，「隧道」看本会话的端口转发。 */
@@ -461,6 +535,7 @@ export function UniterminalTab(props: UniterminalTabProps = {}) {
   /** 弹框居中用的锚点：连接表单这一块。 */
   const formRef = useRef<HTMLDivElement>(null);
   const [passwordVisible, setPasswordVisible] = useState(false);
+  const [passwordRevealBusy, setPasswordRevealBusy] = useState(false);
   /** 认证方式（M2d-2）：密码与私钥各有一个开关，可以同时用，切换立刻影响下一次连接。 */
   const [usePassword, setUsePassword] = useState(true);
   const [useKey, setUseKey] = useState(false);
@@ -514,7 +589,11 @@ export function UniterminalTab(props: UniterminalTabProps = {}) {
   useEffect(() => {
     if (!launcherVisible) return;
     let cancelled = false;
-    const owned = new Set(sessions.entries.map((entry) => entry.id));
+    const owned = new Set<string>();
+    for (const entry of sessions.entries) {
+      owned.add(entry.id);
+      if (entry.agent !== undefined) owned.add(entry.agent.id);
+    }
     void (async () => {
       try {
         const res = await api.get<SessionsResponse>("/api/uniterminal/sessions");
@@ -530,7 +609,11 @@ export function UniterminalTab(props: UniterminalTabProps = {}) {
         // 那会把一条活会话摆成一行「可以关掉」的孤儿，用户一点就会关掉自己的终端
         setOrphans(
           (res.data.sessions ?? []).filter(
-            (item) => typeof item.id === "string" && item.id !== "" && !owned.has(item.id),
+            (item) =>
+              typeof item.id === "string" &&
+              item.id !== "" &&
+              item.channel !== "agent" &&
+              !owned.has(item.id),
           ),
         );
       } catch (error) {
@@ -548,7 +631,11 @@ export function UniterminalTab(props: UniterminalTabProps = {}) {
    * 宿主还活着的补上地址直接重连，宿主里没有的标记「会话已结束」——
    * 而不是把一条连不回来的终端当成还在用。已经连上的条目一个字都不动。
    */
-  const needsReattach = sessions.entries.some((entry) => entry.ended !== true && entry.wsUrl === undefined);
+  const needsReattach = sessions.entries.some(
+    (entry) =>
+      (entry.ended !== true && entry.wsUrl === undefined) ||
+      (entry.agent !== undefined && entry.agent.ended !== true && entry.agent.wsUrl === undefined),
+  );
   useEffect(() => {
     if (!needsReattach) return;
     let cancelled = false;
@@ -649,6 +736,8 @@ export function UniterminalTab(props: UniterminalTabProps = {}) {
     setView("list");
     clear();
     setPendingTrust(undefined);
+    // 上一次“从侧栏菜单打开添加表单”的请求已过时；新请求随后会再写进来。
+    setHostListAddRequest(undefined);
     setRefreshKey((key) => key + 1);
   }, []);
 
@@ -664,6 +753,7 @@ export function UniterminalTab(props: UniterminalTabProps = {}) {
    * 绝不把已经点掉的条目再塞回去。
    */
   const closeSessionEntry = useCallback(async (id: string): Promise<void> => {
+    const entry = sessions.entries.find((item) => item.id === id);
     await closeSession(id, {
       notifyFailure: true,
       failedEvent: "client.close-failed",
@@ -671,7 +761,16 @@ export function UniterminalTab(props: UniterminalTabProps = {}) {
       removeFromBar: true,
       removeOrphanRow: false,
     });
-  }, []);
+    if (entry?.agent !== undefined && entry.agent.ended !== true) {
+      await closeSession(entry.agent.id, {
+        notifyFailure: true,
+        failedEvent: "client.close-failed",
+        closedEvent: "client.agent-session-closed",
+        removeFromBar: false,
+        removeOrphanRow: false,
+      });
+    }
+  }, [sessions.entries]);
 
   /** 断开连接的三条路共用这一份实现：三条路的差别只由参数表达，不各写一份复制品。 */
   async function closeSession(id: string, options: CloseSessionOptions): Promise<void> {
@@ -734,7 +833,7 @@ export function UniterminalTab(props: UniterminalTabProps = {}) {
       // 只有非空数组才带：绝不发空数组，后端缺省即直连。
       const proxyChain = snapshotProxyChainFor(snapshot);
       if (proxyChain !== undefined) request["proxyChain"] = proxyChain;
-      const res = await api.post<CreateSessionResponse>("/api/uniterminal/sessions", { profile: request });
+      const res = await api.post<CreateSessionResponse>("/api/uniterminal/sessions", { profile: request, channel: "user" });
       if (!res.ok) {
         const reason = res.error.message;
         setNotice(mapKeyAuthError(reason) ?? reason);
@@ -757,7 +856,20 @@ export function UniterminalTab(props: UniterminalTabProps = {}) {
         reportClient("client.duplicate-failed", { reason: "missing-ws" });
         return;
       }
-      const entry: SessionEntry = { id, wsUrl: url, title: snapshotTitle(snapshot, "SSH 会话"), profile: snapshot };
+      const agentChannel = await requestAgentChannel(request);
+      if (!agentChannel.ok) {
+        await closeSessionById(id);
+        setNotice("Agent 通道连接失败：" + agentChannel.message);
+        reportClient("client.duplicate-agent-failed", { id, error: agentChannel.message.slice(0, 200) });
+        return;
+      }
+      const entry: SessionEntry = {
+        id,
+        wsUrl: url,
+        title: snapshotTitle(snapshot, "SSH 会话"),
+        profile: snapshot,
+        agent: { id: agentChannel.id, wsUrl: agentChannel.wsUrl },
+      };
       setSessions((prev) =>
         addSession(prev, { ...entry, title: uniqueSessionTitle(prev.entries.map((item) => item.title), entry.title) }),
       );
@@ -865,6 +977,36 @@ export function UniterminalTab(props: UniterminalTabProps = {}) {
     setPendingTrust(undefined);
     setView("form");
   }, []);
+
+  /**
+   * 已记住的密码本来只留在宿主凭据库里：用户点「显示」时才按需读回，
+   * 填进当前表单的密码框并切换成明文。读不到就留在隐藏状态并给出提示。
+   */
+  async function revealSavedPassword(): Promise<void> {
+    if (selected === undefined || passwordRevealBusy) return;
+    setPasswordRevealBusy(true);
+    try {
+      const result = await api.post<{ password?: string }>(
+        "/api/uniterminal/profiles/reveal-password",
+        { profileId: selected.id },
+      );
+      if (!result.ok) {
+        setNotice("读取已保存密码失败：" + result.error.message);
+        return;
+      }
+      const saved = result.data.password;
+      if (typeof saved !== "string" || saved === "") {
+        setNotice("没有找到已保存的密码，请重新输入。");
+        return;
+      }
+      setPassword(saved);
+      setPasswordVisible(true);
+    } catch (error) {
+      setNotice("读取已保存密码失败：" + String(error));
+    } finally {
+      setPasswordRevealBusy(false);
+    }
+  }
 
   /**
    * D10：宿主只认 profiles.json 里的 remember 真值，会话请求里的 remember 并不落库。
@@ -1063,9 +1205,64 @@ async function forgetStoredPassword(profileId: string): Promise<void> {
     }
   }
 
+  /**
+   * 左侧「会话连接」：连接 — 把已保存档案的状态铺好，马上直接连接。
+   * 不把 launcher/view 切到连接表单：已添加的服务器点「连接」不应该先弹一下表单。
+   */
+  function connectSavedProfile(profile: HostProfile): void {
+    if (connecting || pendingAutoConnect.current) return;
+    setConnectionFailure(undefined);
+    setConnectingProfileId(profile.id);
+    selectHost(profile, profile.remember === true);
+    // selectHost 会把 view 设成 form；立即改回 list，下一次渲染直接走自动连接，不显示表单。
+    setView("list");
+    pendingAutoConnect.current = true;
+  }
+
+  /** 左侧「会话连接」：编辑 — 打开已预填的连接表单，用户保存后写回档案。 */
+  function editSavedProfile(profile: HostProfile): void {
+    selectHost(profile, profile.remember === true);
+    setLauncherOpen(true);
+  }
+
+  /** 左侧连接卡上的「连接」：已有该档案的会话就切过去（多个时轮换），没有才发起新连接。 */
+  function openSavedConnection(profile: HostProfile): void {
+    const live = sessions.entries.filter(
+      (entry) => entry.profile?.id === profile.id && entry.ended !== true,
+    );
+    if (live.length === 0) {
+      connectSavedProfile(profile);
+      return;
+    }
+    const current = live.findIndex((entry) => entry.id === activeId);
+    const next = current < 0 ? live[0] : live[(current + 1) % live.length];
+    if (next !== undefined) showSession(next.id);
+  }
+
+  async function removeSavedProfile(profile: HostProfile): Promise<void> {
+    try {
+      const res = await api.del<{ error?: string }>("/api/uniterminal/profiles/" + encodeURIComponent(profile.id));
+      if (!res.ok) {
+        setNotice("删除失败：" + res.error.message);
+        return;
+      }
+      setSavedProfiles((prev) => prev.filter((item) => item.id !== profile.id));
+      setProfilesKey((key) => key + 1);
+      // 主机列表自己按 refreshKey 重拉；不一起刷新的话，左边删掉了、右边还挂着旧行。
+      setRefreshKey((key) => key + 1);
+      setNotice("已删除连接 " + (profile.name || profile.host || profile.id));
+    } catch (error) {
+      setNotice("删除失败：" + String(error));
+    } finally {
+      setPendingDeleteProfile(undefined);
+    }
+  }
+
   async function connect(): Promise<void> {
     // M8-1：连接全程给进度——点完「连接」界面原地不动，用户会以为没反应
     setConnecting(true);
+    setConnectingProfileId(selected?.id);
+    setConnectionFailure(undefined);
     clear();
     setPendingTrust(undefined);
     try {
@@ -1111,7 +1308,7 @@ async function forgetStoredPassword(profileId: string): Promise<void> {
       if (proxyChain !== undefined) profile.proxyChain = proxyChain;
       if (usePassword && password !== "") profile.password = password;
       try {
-        const res = await api.post<CreateSessionResponse>("/api/uniterminal/sessions", { profile });
+        const res = await api.post<CreateSessionResponse>("/api/uniterminal/sessions", { profile, channel: "user" });
         // 宿主对未知路径的兜底是纯文本 "not found"：api.ts 先取 text 再 parse，绝不直接按 JSON 解
         if (!res.ok) {
           const reason = res.error.message;
@@ -1155,6 +1352,13 @@ async function forgetStoredPassword(profileId: string): Promise<void> {
           return;
         }
         const url = "ws://" + info.host + ":" + String(info.port) + info.path;
+        const agentChannel = await requestAgentChannel(profile);
+        if (!agentChannel.ok) {
+          await closeSessionById(id);
+          setNotice("Agent 通道连接失败：" + agentChannel.message);
+          reportClient("client.agent-channel-failed", { id, error: agentChannel.message.slice(0, 200) });
+          return;
+        }
         // 快照只含白名单字段：口令 / 私钥 / 口令短语无论怎么塞都会在这里被丢掉
         const nextSnapshot = sanitizeProfileSnapshot({
           id: profileId,
@@ -1173,6 +1377,7 @@ async function forgetStoredPassword(profileId: string): Promise<void> {
           id,
           wsUrl: url,
           title: snapshotTitle(nextSnapshot ?? {}, connectTargetText(user, host, port)),
+          agent: { id: agentChannel.id, wsUrl: agentChannel.wsUrl },
         };
         if (nextSnapshot !== undefined) nextEntry.profile = nextSnapshot;
         // 会话进会话栏并立刻成为当前会话：这一路不再开任何侧边栏标签（M9-4）
@@ -1388,53 +1593,116 @@ async function forgetStoredPassword(profileId: string): Promise<void> {
     </div>
   ) : undefined;
 
-  /** 会话栏：一条会话一个按钮（当前会话高亮）+ × 关闭 + 末尾的 ＋ 新建。 */
-  const sessionBar =
-    sessions.entries.length === 0 ? undefined : (
-      <div
-        role="tablist"
-        aria-label="会话"
-        className="uniterminal-row-tight uniterminal-wrap uniterminal-fixed"
-        style={{ gap: 6 }}
-      >
-        {sessions.entries.map((entry) => (
-          <span key={entry.id} className="uniterminal-row-tight" style={{ gap: 2 }}>
-            <button
-              type="button"
-              className="uniterminal-viewtab"
-              aria-pressed={entry.id === activeId}
-              title={entry.title}
-              onClick={() => showSession(entry.id)}
-            >
-              {/* 已结束的会话留在会话栏上：用户要看得见它，也得关得掉 */}
-              {entry.ended === true ? "⚠ " : ""}
-              {entry.title}
-            </button>
-            <button
-              type="button"
-              className="uniterminal-viewtab uniterminal-compact"
-              aria-label="断开连接"
-              title="断开连接"
-              onClick={() => {
-                reportClient("client.close-requested", { from: "tab", id: entry.id });
-                setPendingClose({ id: entry.id, title: entry.title });
-              }}
-            >
-              ×
-            </button>
-          </span>
-        ))}
-        <button
-          type="button"
-          className="uniterminal-viewtab"
-          aria-label="新建会话"
-          title="新建会话"
-          onClick={openLauncher}
+  const closeSavedAddMenu = (): void => {
+    if (savedAddMenuRef.current !== null) savedAddMenuRef.current.open = false;
+  };
+
+  function openManualConnectFromSidebar(): void {
+    closeSavedAddMenu();
+    openLauncher();
+    manualConnect();
+  }
+
+  function requestSidebarAddForm(kind: "host" | "group"): void {
+    closeSavedAddMenu();
+    openLauncher();
+    addSeqRef.current += 1;
+    setHostListAddRequest({ kind, seq: addSeqRef.current });
+  }
+
+  /**
+   * 左侧连接栏：按保存的连接去重，同一台主机只出现一次；
+   * 顶部只有一个「＋ 添加」菜单，手动连接 / 添加主机 / 新建分组都在里面，
+   * 主机列表顶栏不再重复一个「＋ 添加」。
+   */
+  const sessionBar = (
+    <div role="navigation" aria-label="会话连接" className="uniterminal-connection-list" style={{ gap: 6 }}>
+      <div className="uniterminal-connection-headline">
+        <span className="uniterminal-connection-heading">会话连接</span>
+        <details
+          className="uniterminal-add-menu"
+          ref={savedAddMenuRef}
+          onBlur={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+              event.currentTarget.open = false;
+            }
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") event.currentTarget.open = false;
+          }}
         >
-          ＋
-        </button>
+          <summary className="uniterminal-add-summary" aria-label="添加连接">
+            ＋ 添加
+          </summary>
+          <div className="uniterminal-add-menu-panel">
+            <button type="button" disabled={connecting} onClick={openManualConnectFromSidebar}>
+              手动连接
+            </button>
+            <button type="button" disabled={connecting} onClick={() => requestSidebarAddForm("host")}>
+              添加主机
+            </button>
+            <button type="button" disabled={connecting} onClick={() => requestSidebarAddForm("group")}>
+              新建分组
+            </button>
+          </div>
+        </details>
       </div>
-    );
+      {savedProfiles.map((profile) => {
+        const live = sessions.entries.filter(
+          (entry) => entry.profile?.id === profile.id && entry.ended !== true,
+        ).length;
+        const isConnecting = connectingProfileId === profile.id;
+        const failed = connectionFailure?.id === profile.id && !isConnecting;
+        const label = profile.name || profile.host || profile.id;
+        return (
+          <div key={profile.id} className="uniterminal-connection-card">
+            <span className="uniterminal-connection-card-name" title={label}>
+              {label}
+            </span>
+            <span className="uniterminal-connection-card-actions">
+              <button
+                type="button"
+                className={
+                  live > 0
+                    ? "uniterminal-connection-connected"
+                    : isConnecting
+                      ? "uniterminal-connection-connecting"
+                      : failed
+                        ? "uniterminal-connection-failed"
+                        : undefined
+                }
+                disabled={isConnecting}
+                aria-busy={isConnecting || undefined}
+                title={
+                  isConnecting
+                    ? "正在连接…"
+                    : live > 0
+                    ? "已连接" + (live > 1 ? " · " + String(live) + " 个会话" : "") + "（点击切换）"
+                    : failed
+                      ? "连接失败，点击重试"
+                      : "连接 " + label
+                }
+                onClick={() => openSavedConnection(profile)}
+              >
+                {isConnecting ? "连接中…" : live > 0 ? "已连接" : failed ? "重试" : "连接"}
+              </button>
+              <button type="button" title={"编辑 " + label} onClick={() => editSavedProfile(profile)}>
+                编辑
+              </button>
+              <button type="button" title={"删除 " + label} onClick={() => setPendingDeleteProfile(profile)}>
+                删除
+              </button>
+            </span>
+            {failed && (
+              <span className="uniterminal-connection-card-error" title={connectionFailure?.message}>
+                连接失败
+              </span>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
 
   /** 当前会话的工具栏：没有会话、或启动器占着主区域时不出现。 */
   const sessionToolbar =
@@ -1487,6 +1755,8 @@ async function forgetStoredPassword(profileId: string): Promise<void> {
         <button
           type="button"
           className="uniterminal-viewtab"
+          aria-label="断开连接"
+          title="断开连接"
           style={{ color: COLOR_DANGER }}
           onClick={() => {
                 reportClient("client.close-requested", { from: "toolbar", id: activeEntry.id });
@@ -1549,14 +1819,24 @@ async function forgetStoredPassword(profileId: string): Promise<void> {
             />
             <button
               type="button"
-              disabled={!usePassword}
+              disabled={!usePassword || passwordRevealBusy}
               className="uniterminal-self-center uniterminal-compact-wide"
               aria-label={passwordVisible ? "隐藏密码" : "显示密码"}
               title={passwordVisible ? "隐藏密码" : "显示密码"}
               aria-pressed={passwordVisible}
-              onClick={() => setPasswordVisible((visible) => !visible)}
+              onClick={() => {
+                if (passwordVisible) {
+                  setPasswordVisible(false);
+                  return;
+                }
+                if (selectedRemembered && password === "") {
+                  void revealSavedPassword();
+                  return;
+                }
+                setPasswordVisible(true);
+              }}
             >
-              {passwordVisible ? "隐藏" : "显示"}
+              {passwordRevealBusy ? "读取中…" : passwordVisible ? "隐藏" : "显示"}
             </button>
           </div>
         </label>
@@ -1724,7 +2004,6 @@ async function forgetStoredPassword(profileId: string): Promise<void> {
 
   return (
     <div className="uniterminal-pane" ref={mainPaneRef}>
-      {sessionBar}
       {/* 连接表单开着时，连接相关的反馈由表单自己就地显示（按钮下方）；
           否则同一条错误会在顶部和底部各出现一次。 */}
       {/* 断开连接前确认：会话一断，里面正在跑的命令就没了 */}
@@ -1743,6 +2022,20 @@ async function forgetStoredPassword(profileId: string): Promise<void> {
           }}
         />
       )}
+      {pendingDeleteProfile !== undefined && (
+        <ConfirmDialog
+          title="删除连接"
+          message={
+            "从已保存连接中删除「" +
+            (pendingDeleteProfile.name || pendingDeleteProfile.host || pendingDeleteProfile.id) +
+            "」？已打开的会话不受影响。"
+          }
+          confirmLabel="删除"
+          danger
+          onCancel={() => setPendingDeleteProfile(undefined)}
+          onConfirm={() => void removeSavedProfile(pendingDeleteProfile)}
+        />
+      )}
       {/* 顶部一处：同样两个常驻容器；"表单打开时不在顶部重复显示"这条作用在文字上 */}
       <div {...noticeLiveProps("ok")} className="uniterminal-live">
         {!(launcherVisible && view === "form") && notice !== undefined && notice.kind === "ok" && (
@@ -1754,26 +2047,19 @@ async function forgetStoredPassword(profileId: string): Promise<void> {
           <div className={noticeClassName(notice.kind)}>{notice.text}</div>
         )}
       </div>
-      {/* 启动器（主机列表 / 连接表单）：开着时只把会话区藏起来，一条终端都不卸载 */}
-      {launcherVisible && (
-        <div className="uniterminal-col-gap uniterminal-grow uniterminal-fill">
-          {/* 列表常驻：连接表单改成浮层，背后仍能看到主机，切走也不必重建列表 */}
-          <>
-            {legacyBanner}
-            {orphanBanner}
-            <div className="uniterminal-grow uniterminal-fill">
-              <HostListView onSelect={selectHost} onManualConnect={manualConnect} refreshKey={refreshKey} />
-            </div>
-          </>
-          {view === "form" && connectForm}
-        </div>
-      )}
       {/* 会话区：每条会话一个容器，只隐藏不卸载（display:none）——切回来不必重放缓冲 */}
-      <div
-        className="uniterminal-col-gap uniterminal-grow uniterminal-fill"
-        style={{ display: launcherVisible ? "none" : "flex" }}
-      >
-        {sessionToolbar}
+      <div className="uniterminal-session-layout">
+        <aside
+          className="uniterminal-connection-sidebar"
+          aria-label="会话连接"
+        >
+          {sessionBar}
+        </aside>
+        <div
+          className="uniterminal-col-gap uniterminal-grow uniterminal-fill"
+          style={{ display: launcherVisible ? "none" : "flex" }}
+        >
+          {sessionToolbar}
         {/* 外观面板（M6-2）：本地 state 即时喂给终端预览，保存由面板自己 POST */}
         {appearanceOpen && (
         <div className="uniterminal-overlay">
@@ -1819,7 +2105,31 @@ async function forgetStoredPassword(profileId: string): Promise<void> {
               </div>
             ) : (
               <>
-                <TerminalView sessionId={entry.id} wsUrl={entry.wsUrl} onNotice={setNotice} appearance={appearance} />
+                {entry.agent === undefined ? (
+                  <TerminalView sessionId={entry.id} wsUrl={entry.wsUrl} onNotice={setNotice} appearance={appearance} />
+                ) : (
+                  <div className="uniterminal-dual">
+                    <section className="uniterminal-dual-pane" aria-label="用户通道">
+                      <div className="uniterminal-channel-label">用户通道</div>
+                      <TerminalView sessionId={entry.id} wsUrl={entry.wsUrl} onNotice={setNotice} appearance={appearance} />
+                    </section>
+                    <section className="uniterminal-dual-pane" aria-label="Agent 通道">
+                      <div className="uniterminal-channel-label">Agent 通道</div>
+                      {entry.agent.ended === true ? (
+                        <span className="uniterminal-hint">Agent 通道已结束</span>
+                      ) : entry.agent.wsUrl === undefined ? (
+                        <span className="uniterminal-hint">正在接回 Agent 通道…</span>
+                      ) : (
+                        <TerminalView
+                          sessionId={entry.agent.id}
+                          wsUrl={entry.agent.wsUrl}
+                          onNotice={setNotice}
+                          appearance={appearance}
+                        />
+                      )}
+                    </section>
+                  </div>
+                )}
                 {/* M8-20 状态栏：终端高度跟着缩，尺寸交给 TerminalView 自己的 ResizeObserver + fit，这里不做任何计算 */}
                 {/* 非活动标签、非当前会话都不算活动：轮询闸门在这里与 visible、activeId 取与（M9-4） */}
                 <StatusBar
@@ -1858,6 +2168,22 @@ async function forgetStoredPassword(profileId: string): Promise<void> {
                 <TunnelPanel sessionId={activeEntry.id} />
               </div>
             </div>
+          </div>
+        )}
+        </div>
+        {launcherVisible && (
+          <div className="uniterminal-col-gap uniterminal-grow uniterminal-fill">
+            {legacyBanner}
+            {orphanBanner}
+            <div className="uniterminal-grow uniterminal-fill">
+              <HostListView
+                onSelect={selectHost}
+                onManualConnect={manualConnect}
+                refreshKey={refreshKey}
+                addRequest={hostListAddRequest}
+              />
+            </div>
+            {view === "form" && connectForm}
           </div>
         )}
       </div>

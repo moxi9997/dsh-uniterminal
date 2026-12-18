@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { defineConfig, type TsdownPlugin } from "tsdown";
 
 // 客户端包裹的 id 与真实宿主产物一致：取包名（见 @linxin666/dsh-ssh/lib/client.js）。
-const CLIENT_MODULE_ID = "@winking-r/dsh-uniterminal";
+const CLIENT_MODULE_ID = "dsh-ssh-dual-terminal";
 
 const CLIENT_BANNER = [
   "window.__ModuleLoader__.load({",

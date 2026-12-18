@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "SSH dual-channel terminal",
+    "description": "A right-sidebar SSH terminal with two independent PTYs: a user channel and an agent channel. Built on the UniTerminal host, SFTP and tunnel features."
+  }
+}
